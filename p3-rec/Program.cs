@@ -6,32 +6,24 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Spectre.Console;
 
-const string ApiBaseUrl = "https://pages.mini.pw.edu.pl/~hermant";
-const string LinuxRecordingsDir = "/home2/samba/hermant/recordings";
-const string WindowsRecordingsDir = @"Z:\hermant\recordings";
-string[] allowedCourses = ["P3A", "P3Z"];
+const string ApiBaseUrl = "https://sms.mini.pw.edu.pl";
+const string AllowedLinuxPrefix = "/home2/samba/";
+const string AllowedWindowsPrefix = @"\\nonus\teachers\";
 
-string? course = ParseCourseArgument(args, allowedCourses);
-if (course is null)
-{
-    SafeMarkupLine("[bold red]Invalid or missing course argument.[/]");
-    SafeMarkupLine("Usage: [bold]p3-rec <P3A|P3Z>[/] or [bold]p3-rec --course <P3A|P3Z>[/]");
-    return 1;
-}
-
+string? course = ParseOptionalCourseArgument(args);
 string username = Environment.UserName;
-string hostname = GetShortHostName();
+string localHostname = GetShortHostName();
 
 using var httpClient = new HttpClient
 {
     Timeout = TimeSpan.FromSeconds(15)
 };
 
-CreateRecordingResponse recording;
+SmsCreateRecordingResponse recording;
 try
 {
     SafeMarkupLine("[grey]Initializing recording session...[/]");
-    recording = await CreateRecordingAsync(httpClient, username, course, hostname);
+    recording = await CreateRecordingAsync(httpClient, username, course);
 }
 catch (Exception ex)
 {
@@ -42,14 +34,17 @@ catch (Exception ex)
 string recordingPath;
 try
 {
-    recordingPath = GetRecordingPath(recording.Filename);
+    recordingPath = GetValidatedRecordingPath(recording.Path);
 }
-catch (PlatformNotSupportedException ex)
+catch (Exception ex)
 {
     SafeMarkupLine($"[bold red]{Markup.Escape(ex.Message)}[/]");
-    await TryFinalizeRecordingAsync(httpClient, recording.Filename, recording.Token);
     return 1;
 }
+
+string displayHost = !string.IsNullOrWhiteSpace(recording.Hostname)
+    ? recording.Hostname
+    : localHostname;
 
 int exitCode = 0;
 using var shutdownComplete = new ManualResetEventSlim(false);
@@ -119,8 +114,6 @@ if (OperatingSystem.IsWindows())
         if (ctrlType is 2 or 5 or 6)
         {
             RequestStop();
-            // Windows terminates the process shortly after this handler returns,
-            // so wait briefly for ffmpeg to stop and finalize_recording.php to complete.
             shutdownComplete.Wait(TimeSpan.FromSeconds(4.5));
             return true;
         }
@@ -184,7 +177,7 @@ try
     {
         try
         {
-            AnsiConsole.Live(BuildStatusLayout(course, username, hostname, TimeSpan.Zero, stopping: false))
+            AnsiConsole.Live(BuildStatusLayout(course, username, displayHost, TimeSpan.Zero, stopping: false))
                 .Start(ctx =>
                 {
                     DateTime? stopStartedAt = null;
@@ -209,14 +202,14 @@ try
                             }
                         }
 
-                        ctx.UpdateTarget(BuildStatusLayout(course, username, hostname, stopwatch.Elapsed, stopping));
+                        ctx.UpdateTarget(BuildStatusLayout(course, username, displayHost, stopwatch.Elapsed, stopping));
                         Thread.Sleep(500);
                     }
                 });
         }
         catch (IOException)
         {
-            // Terminal closed (e.g. SIGHUP on Linux); continue to stop ffmpeg and finalize cleanly.
+            // Terminal closed (e.g. SIGHUP on Linux); continue to stop ffmpeg and flush cleanly.
         }
 
         EnsureFFmpegStopped();
@@ -279,7 +272,6 @@ finally
     }
 
     ffmpeg?.Dispose();
-    await TryFinalizeRecordingAsync(httpClient, recording.Filename, recording.Token);
     shutdownComplete.Set();
 
     if (OperatingSystem.IsWindows() && winCtrlHandler is not null)
@@ -313,32 +305,22 @@ static void SafeMarkupLine(string markup)
     }
 }
 
-static string? ParseCourseArgument(string[] args, string[] allowedCourses)
+static string? ParseOptionalCourseArgument(string[] args)
 {
-    string? rawCourse = null;
-
     for (int i = 0; i < args.Length; i++)
     {
         if ((args[i] is "--course" or "-c") && i + 1 < args.Length)
         {
-            rawCourse = args[i + 1];
-            break;
+            return args[i + 1].Trim().ToUpperInvariant();
         }
 
         if (!args[i].StartsWith('-'))
         {
-            rawCourse = args[i];
-            break;
+            return args[i].Trim().ToUpperInvariant();
         }
     }
 
-    if (string.IsNullOrWhiteSpace(rawCourse))
-    {
-        return null;
-    }
-
-    string normalized = rawCourse.Trim().ToUpperInvariant();
-    return allowedCourses.Contains(normalized) ? normalized : null;
+    return null;
 }
 
 static string GetShortHostName()
@@ -363,19 +345,40 @@ static string GetShortHostName()
     return shortName.Trim().ToLowerInvariant();
 }
 
-static string GetRecordingPath(string filename)
+static string GetValidatedRecordingPath(SmsRecordingPaths? paths)
 {
+    if (paths is null)
+    {
+        throw new InvalidOperationException("Server response did not include recording paths.");
+    }
+
+    string? selectedPath;
     if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
     {
-        return Path.Combine(LinuxRecordingsDir, filename);
+        selectedPath = paths.Linux;
+        if (string.IsNullOrWhiteSpace(selectedPath) ||
+            !selectedPath.StartsWith(AllowedLinuxPrefix, StringComparison.Ordinal) ||
+            selectedPath.Contains("..", StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException("Server returned an invalid Linux recording path.");
+        }
     }
-
-    if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+    else if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
     {
-        return Path.Combine(WindowsRecordingsDir, filename);
+        selectedPath = paths.Windows;
+        if (string.IsNullOrWhiteSpace(selectedPath) ||
+            !selectedPath.StartsWith(AllowedWindowsPrefix, StringComparison.OrdinalIgnoreCase) ||
+            selectedPath.Contains("..", StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException("Server returned an invalid Windows recording path.");
+        }
+    }
+    else
+    {
+        throw new PlatformNotSupportedException("Unsupported operating system. Only Linux and Windows are supported.");
     }
 
-    throw new PlatformNotSupportedException("Unsupported operating system. Only Linux and Windows are supported.");
+    return selectedPath;
 }
 
 static Process StartFFmpeg(ConcurrentQueue<string> errorLines)
@@ -464,7 +467,7 @@ static Process StartFFmpeg(ConcurrentQueue<string> errorLines)
 }
 
 static Spectre.Console.Rendering.IRenderable BuildStatusLayout(
-    string course,
+    string? course,
     string username,
     string hostname,
     TimeSpan elapsed,
@@ -478,8 +481,14 @@ static Spectre.Console.Rendering.IRenderable BuildStatusLayout(
         .Border(TableBorder.Rounded)
         .HideHeaders()
         .AddColumn("Key")
-        .AddColumn("Value")
-        .AddRow("[grey]Course[/]", $"[bold]{Markup.Escape(course)}[/]")
+        .AddColumn("Value");
+
+    if (!string.IsNullOrWhiteSpace(course))
+    {
+        info.AddRow("[grey]Course[/]", $"[bold]{Markup.Escape(course)}[/]");
+    }
+
+    info
         .AddRow("[grey]User[/]", Markup.Escape(username))
         .AddRow("[grey]Host[/]", Markup.Escape(hostname))
         .AddRow("[grey]Elapsed[/]", elapsed.ToString(@"hh\:mm\:ss"));
@@ -491,97 +500,56 @@ static Spectre.Console.Rendering.IRenderable BuildStatusLayout(
     return new Rows(header, Align.Center(info), Align.Center(footer));
 }
 
-static async Task<CreateRecordingResponse> CreateRecordingAsync(
+static async Task<SmsCreateRecordingResponse> CreateRecordingAsync(
     HttpClient client,
     string username,
-    string course,
-    string hostname)
+    string? course)
 {
-    using var content = new FormUrlEncodedContent(
-    [
-        new KeyValuePair<string, string>("username", username),
-        new KeyValuePair<string, string>("course", course),
-        new KeyValuePair<string, string>("hostname", hostname)
-    ]);
+    string url = $"{ApiBaseUrl}/create?username={Uri.EscapeDataString(username)}";
+    if (!string.IsNullOrWhiteSpace(course))
+    {
+        url += $"&course={Uri.EscapeDataString(course)}";
+    }
 
-    using HttpResponseMessage response = await client.PostAsync($"{ApiBaseUrl}/create_recording.php", content);
+    using HttpResponseMessage response = await client.GetAsync(url);
     string body = await response.Content.ReadAsStringAsync();
 
-    CreateRecordingResponse? payload;
+    SmsCreateRecordingResponse? payload;
     try
     {
-        payload = JsonSerializer.Deserialize(body, RecordingJsonContext.Default.CreateRecordingResponse);
+        payload = JsonSerializer.Deserialize(body, RecordingJsonContext.Default.SmsCreateRecordingResponse);
     }
     catch (JsonException)
     {
         throw new InvalidOperationException($"Unexpected response from server (HTTP {(int)response.StatusCode}).");
     }
 
-    if (!response.IsSuccessStatusCode || payload?.Status != "success")
+    if (!response.IsSuccessStatusCode)
     {
         string errorMessage = payload?.Error ?? $"HTTP {(int)response.StatusCode}";
         throw new InvalidOperationException(errorMessage);
     }
 
-    if (string.IsNullOrWhiteSpace(payload.Filename) || string.IsNullOrWhiteSpace(payload.Token))
+    if (payload is null || string.IsNullOrWhiteSpace(payload.Filename) || payload.Path is null)
     {
         throw new InvalidOperationException("Server returned an incomplete recording response.");
-    }
-
-    if (Path.GetFileName(payload.Filename) != payload.Filename || payload.Filename.Contains(".."))
-    {
-        throw new InvalidOperationException("Server returned an invalid filename.");
     }
 
     return payload;
 }
 
-static async Task TryFinalizeRecordingAsync(HttpClient client, string filename, string token)
-{
-    try
-    {
-        using var content = new FormUrlEncodedContent(
-        [
-            new KeyValuePair<string, string>("filename", filename),
-            new KeyValuePair<string, string>("token", token)
-        ]);
+sealed record SmsRecordingPaths(
+    [property: JsonPropertyName("windows")] string? Windows,
+    [property: JsonPropertyName("linux")] string? Linux);
 
-        using HttpResponseMessage response = await client.PostAsync($"{ApiBaseUrl}/finalize_recording.php", content);
-        if (!response.IsSuccessStatusCode)
-        {
-            string body = await response.Content.ReadAsStringAsync();
-            FinalizeRecordingResponse? payload = null;
-            try
-            {
-                payload = JsonSerializer.Deserialize(body, RecordingJsonContext.Default.FinalizeRecordingResponse);
-            }
-            catch (JsonException)
-            {
-                // Ignore parse failure on error body.
-            }
-
-            string err = payload?.Error ?? $"HTTP {(int)response.StatusCode}";
-            SafeMarkupLine($"[yellow]Warning: failed to finalize recording on server ({Markup.Escape(err)}).[/]");
-        }
-    }
-    catch (Exception ex)
-    {
-        SafeMarkupLine($"[yellow]Warning: could not reach server to finalize recording ({Markup.Escape(ex.Message)}).[/]");
-    }
-}
-
-sealed record CreateRecordingResponse(
-    [property: JsonPropertyName("status")] string? Status,
-    [property: JsonPropertyName("filename")] string Filename,
-    [property: JsonPropertyName("token")] string Token,
+sealed record SmsCreateRecordingResponse(
+    [property: JsonPropertyName("ip")] string? Ip,
+    [property: JsonPropertyName("hostname")] string? Hostname,
+    [property: JsonPropertyName("filename")] string? Filename,
+    [property: JsonPropertyName("path")] SmsRecordingPaths? Path,
     [property: JsonPropertyName("error")] string? Error);
 
-sealed record FinalizeRecordingResponse(
-    [property: JsonPropertyName("status")] string? Status,
-    [property: JsonPropertyName("error")] string? Error);
-
-[JsonSerializable(typeof(CreateRecordingResponse))]
-[JsonSerializable(typeof(FinalizeRecordingResponse))]
+[JsonSerializable(typeof(SmsCreateRecordingResponse))]
 internal sealed partial class RecordingJsonContext : JsonSerializerContext;
 
 internal static partial class WindowsConsoleNative

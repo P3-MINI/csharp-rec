@@ -1,27 +1,19 @@
-# p3-rec
+# p3-rec (SMS migration branch)
 
-Screen recorder for Programming 3 - Advanced (`P3A`) and Programowanie 3 - Zaawansowane (`P3Z`) course assignments.
+Screen recorder prepared for the new SMS service (`https://sms.mini.pw.edu.pl`).
 
 ## Functionality
 
-- Records the desktop using `ffmpeg` (MPEG-TS `.ts` format).
+- Records the desktop using `ffmpeg` (MPEG-TS `.ts`, `yuv420p`, `crf 28`, `zerolatency`).
 - Cross-platform: supports Windows (`gdigrab`) and Linux (`x11grab`).
-- Requests a recording file from `https://pages.mini.pw.edu.pl/~hermant/create_recording.php` and locks permissions on exit via `finalize_recording.php`.
-- Saves recordings to the Samba share (`/home2/samba/hermant/recordings` on Linux, `Z:\hermant\recordings` on Windows) using the naming scheme:
-  ```
-  {COURSE}_{username}_{short-hostname}_{YYYYMMDD}_{HHMMSS}_{rand8}.ts
-  ```
-  Example: `P3A_student1_p21817_20261127_191425_f856ef65.ts`
+- Calls `GET https://sms.mini.pw.edu.pl/create?username=<login>` (with optional `&course=<course>`) and writes directly to the server-provided `path.linux` / `path.windows` location.
+- Hides the recording filename from both the terminal UI and `ffmpeg` process arguments.
 
 ## Usage
 
 ```bash
+p3-rec
+# or with an optional course argument:
 p3-rec P3A
 p3-rec P3Z
-# or
-p3-rec --course P3A
 ```
-
-Preconfigured launchers are provided for both courses:
-- Windows: `fairplay-p3a.bat`, `fairplay-p3z.bat`
-- Linux: `fairplay-p3a.desktop`, `fairplay-p3z.desktop`
