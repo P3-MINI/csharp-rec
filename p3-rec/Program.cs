@@ -10,7 +10,6 @@ const string ApiBaseUrl = "https://sms.mini.pw.edu.pl";
 const string AllowedLinuxPrefix = "/home2/samba/";
 const string AllowedWindowsPrefix = @"\\nonus\teachers\";
 
-string? course = ParseOptionalCourseArgument(args);
 string username = Environment.UserName;
 string localHostname = GetShortHostName();
 
@@ -23,7 +22,7 @@ SmsCreateRecordingResponse recording;
 try
 {
     SafeMarkupLine("[grey]Initializing recording session...[/]");
-    recording = await CreateRecordingAsync(httpClient, username, course);
+    recording = await CreateRecordingAsync(httpClient, username);
 }
 catch (Exception ex)
 {
@@ -177,7 +176,7 @@ try
     {
         try
         {
-            AnsiConsole.Live(BuildStatusLayout(course, username, displayHost, TimeSpan.Zero, stopping: false))
+            AnsiConsole.Live(BuildStatusLayout(username, displayHost, TimeSpan.Zero, stopping: false))
                 .Start(ctx =>
                 {
                     DateTime? stopStartedAt = null;
@@ -202,7 +201,7 @@ try
                             }
                         }
 
-                        ctx.UpdateTarget(BuildStatusLayout(course, username, displayHost, stopwatch.Elapsed, stopping));
+                        ctx.UpdateTarget(BuildStatusLayout(username, displayHost, stopwatch.Elapsed, stopping));
                         Thread.Sleep(500);
                     }
                 });
@@ -303,24 +302,6 @@ static void SafeMarkupLine(string markup)
     {
         // Ignore if stdout is already closed (e.g. terminal closed with X).
     }
-}
-
-static string? ParseOptionalCourseArgument(string[] args)
-{
-    for (int i = 0; i < args.Length; i++)
-    {
-        if ((args[i] is "--course" or "-c") && i + 1 < args.Length)
-        {
-            return args[i + 1].Trim().ToUpperInvariant();
-        }
-
-        if (!args[i].StartsWith('-'))
-        {
-            return args[i].Trim().ToUpperInvariant();
-        }
-    }
-
-    return null;
 }
 
 static string GetShortHostName()
@@ -467,7 +448,6 @@ static Process StartFFmpeg(ConcurrentQueue<string> errorLines)
 }
 
 static Spectre.Console.Rendering.IRenderable BuildStatusLayout(
-    string? course,
     string username,
     string hostname,
     TimeSpan elapsed,
@@ -481,20 +461,13 @@ static Spectre.Console.Rendering.IRenderable BuildStatusLayout(
         .Border(TableBorder.Rounded)
         .HideHeaders()
         .AddColumn("Key")
-        .AddColumn("Value");
-
-    if (!string.IsNullOrWhiteSpace(course))
-    {
-        info.AddRow("[grey]Course[/]", $"[bold]{Markup.Escape(course)}[/]");
-    }
-
-    info
+        .AddColumn("Value")
         .AddRow("[grey]User[/]", Markup.Escape(username))
         .AddRow("[grey]Host[/]", Markup.Escape(hostname))
         .AddRow("[grey]Elapsed[/]", elapsed.ToString(@"hh\:mm\:ss"));
 
     var footer = new Markup(stopping
-        ? "[bold yellow]Finalizing recording, please wait...[/]"
+        ? "[bold yellow]Stopping recording, please wait...[/]"
         : "[grey]Press [bold]Ctrl+C[/] to stop recording.[/]");
 
     return new Rows(header, Align.Center(info), Align.Center(footer));
@@ -502,14 +475,9 @@ static Spectre.Console.Rendering.IRenderable BuildStatusLayout(
 
 static async Task<SmsCreateRecordingResponse> CreateRecordingAsync(
     HttpClient client,
-    string username,
-    string? course)
+    string username)
 {
     string url = $"{ApiBaseUrl}/create?username={Uri.EscapeDataString(username)}";
-    if (!string.IsNullOrWhiteSpace(course))
-    {
-        url += $"&course={Uri.EscapeDataString(course)}";
-    }
 
     using HttpResponseMessage response = await client.GetAsync(url);
     string body = await response.Content.ReadAsStringAsync();

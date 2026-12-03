@@ -1,8 +1,0 @@
-#!/usr/bin/env xdg-open
-[Desktop Entry]
-Name=FairPlay (P3Z)
-Comment=MINI FairPlay system - Programowanie 3 Zaawansowane
-Type=Application
-Exec=/home2/samba/hermant/public/p3-rec-linux/p3-rec P3Z
-StartupNotify=false
-Terminal=true

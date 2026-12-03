@@ -1,8 +1,0 @@
-#!/usr/bin/env xdg-open
-[Desktop Entry]
-Name=FairPlay (P3A)
-Comment=MINI FairPlay system - Programming 3 Advanced
-Type=Application
-Exec=/home2/samba/hermant/public/p3-rec-linux/p3-rec P3A
-StartupNotify=false
-Terminal=true
