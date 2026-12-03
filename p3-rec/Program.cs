@@ -129,17 +129,31 @@ if (OperatingSystem.IsWindows())
     WindowsConsoleNative.SetConsoleCtrlHandler(winCtrlHandler, true);
 }
 
+FileStream? outputStream = null;
+Task? copyTask = null;
+
 try
 {
     if (!File.Exists(recordingPath))
     {
-        SafeMarkupLine($"[bold red]Recording file not accessible at:[/] {Markup.Escape(recordingPath)}");
+        SafeMarkupLine("[bold red]Recording storage is not accessible.[/]");
         SafeMarkupLine("[yellow]Check that the Samba share is mounted and accessible.[/]");
         return 1;
     }
 
+    // Open the pre-created file inside p3-rec and pipe ffmpeg stdout to it,
+    // so the random filename is never exposed on screen or in process arguments.
+    outputStream = new FileStream(
+        recordingPath,
+        FileMode.Open,
+        FileAccess.Write,
+        FileShare.ReadWrite,
+        bufferSize: 4096,
+        useAsync: true);
+
     var ffmpegErrors = new ConcurrentQueue<string>();
-    ffmpeg = StartFFmpeg(recordingPath, ffmpegErrors);
+    ffmpeg = StartFFmpeg(ffmpegErrors);
+    copyTask = CopyAndFlushAsync(ffmpeg.StandardOutput.BaseStream, outputStream);
 
     ConsoleCancelEventHandler cancelHandler = (_, e) =>
     {
@@ -170,7 +184,7 @@ try
     {
         try
         {
-            AnsiConsole.Live(BuildStatusLayout(course, username, hostname, recording.Filename, TimeSpan.Zero, stopping: false))
+            AnsiConsole.Live(BuildStatusLayout(course, username, hostname, TimeSpan.Zero, stopping: false))
                 .Start(ctx =>
                 {
                     DateTime? stopStartedAt = null;
@@ -195,7 +209,7 @@ try
                             }
                         }
 
-                        ctx.UpdateTarget(BuildStatusLayout(course, username, hostname, recording.Filename, stopwatch.Elapsed, stopping));
+                        ctx.UpdateTarget(BuildStatusLayout(course, username, hostname, stopwatch.Elapsed, stopping));
                         Thread.Sleep(500);
                     }
                 });
@@ -206,6 +220,10 @@ try
         }
 
         EnsureFFmpegStopped();
+        if (copyTask is not null)
+        {
+            await copyTask;
+        }
     }
     finally
     {
@@ -235,6 +253,31 @@ catch (Exception ex)
 finally
 {
     EnsureFFmpegStopped();
+    if (copyTask is not null)
+    {
+        try
+        {
+            await copyTask;
+        }
+        catch
+        {
+            // Ignore stream copy errors during teardown.
+        }
+    }
+
+    if (outputStream is not null)
+    {
+        try
+        {
+            await outputStream.FlushAsync();
+            await outputStream.DisposeAsync();
+        }
+        catch
+        {
+            // Ignore flush/close errors during teardown.
+        }
+    }
+
     ffmpeg?.Dispose();
     await TryFinalizeRecordingAsync(httpClient, recording.Filename, recording.Token);
     shutdownComplete.Set();
@@ -246,6 +289,17 @@ finally
 }
 
 return exitCode;
+
+static async Task CopyAndFlushAsync(Stream source, FileStream destination)
+{
+    byte[] buffer = new byte[16 * 1024];
+    int bytesRead;
+    while ((bytesRead = await source.ReadAsync(buffer)) > 0)
+    {
+        await destination.WriteAsync(buffer.AsMemory(0, bytesRead));
+        await destination.FlushAsync();
+    }
+}
 
 static void SafeMarkupLine(string markup)
 {
@@ -324,7 +378,7 @@ static string GetRecordingPath(string filename)
     throw new PlatformNotSupportedException("Unsupported operating system. Only Linux and Windows are supported.");
 }
 
-static Process StartFFmpeg(string recordingPath, ConcurrentQueue<string> errorLines)
+static Process StartFFmpeg(ConcurrentQueue<string> errorLines)
 {
     string[] ffmpegArgs;
 
@@ -341,13 +395,14 @@ static Process StartFFmpeg(string recordingPath, ConcurrentQueue<string> errorLi
             "-i", display,
             "-c:v", "libx264",
             "-pix_fmt", "yuv420p",
+            "-tune", "zerolatency",
             "-g", "10",
             "-keyint_min", "10",
             "-preset", "fast",
+            "-flush_packets", "1",
             "-f", "mpegts",
-            "-y",
             "-loglevel", "error",
-            recordingPath
+            "pipe:1"
         ];
     }
     else if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
@@ -359,13 +414,14 @@ static Process StartFFmpeg(string recordingPath, ConcurrentQueue<string> errorLi
             "-i", "desktop",
             "-c:v", "libx264",
             "-pix_fmt", "yuv420p",
+            "-tune", "zerolatency",
             "-g", "10",
             "-keyint_min", "10",
             "-preset", "fast",
+            "-flush_packets", "1",
             "-f", "mpegts",
-            "-y",
             "-loglevel", "error",
-            recordingPath
+            "pipe:1"
         ];
     }
     else
@@ -377,6 +433,7 @@ static Process StartFFmpeg(string recordingPath, ConcurrentQueue<string> errorLi
     {
         FileName = "ffmpeg",
         RedirectStandardInput = true,
+        RedirectStandardOutput = true,
         RedirectStandardError = true,
         UseShellExecute = false
     };
@@ -408,7 +465,6 @@ static Spectre.Console.Rendering.IRenderable BuildStatusLayout(
     string course,
     string username,
     string hostname,
-    string filename,
     TimeSpan elapsed,
     bool stopping)
 {
@@ -424,7 +480,6 @@ static Spectre.Console.Rendering.IRenderable BuildStatusLayout(
         .AddRow("[grey]Course[/]", $"[bold]{Markup.Escape(course)}[/]")
         .AddRow("[grey]User[/]", Markup.Escape(username))
         .AddRow("[grey]Host[/]", Markup.Escape(hostname))
-        .AddRow("[grey]File[/]", Markup.Escape(filename))
         .AddRow("[grey]Elapsed[/]", elapsed.ToString(@"hh\:mm\:ss"));
 
     var footer = new Markup(stopping
