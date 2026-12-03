@@ -8,5 +8,4 @@ if not exist Z:\ (
     )
 )
 cd /D Z:\hermant\public\p3-rec-windows
-p3-rec.exe
-if errorlevel 1 pause
+start "" p3-rec.exe

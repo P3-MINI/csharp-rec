@@ -5,4 +5,4 @@ Comment=MINI FairPlay system
 Type=Application
 Exec=/home2/samba/hermant/public/p3-rec-linux/p3-rec
 StartupNotify=false
-Terminal=true
+Terminal=false
