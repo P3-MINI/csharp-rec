@@ -12,10 +12,10 @@ jobs:
         os: [ubuntu-latest, windows-latest]
 
     steps:
-    - uses: actions/checkout@v3
+    - uses: actions/checkout@v4
 
     - name: Setup .NET Core
-      uses: actions/setup-dotnet@v3
+      uses: actions/setup-dotnet@v4
       with:
         dotnet-version: '9.0.x'
 
@@ -25,11 +25,11 @@ jobs:
     - name: Build and publish
       run: dotnet publish -c Release -r ${{ matrix.os == 'windows-latest' && 'win-x64' || 'linux-x64' }} --self-contained
 
-    - name: Compress artifact
+    - name: Compress artifact (Linux)
       if: matrix.os == 'ubuntu-latest'
       run: tar -czvf p3-rec-linux-x64.tar.gz -C ./p3-rec/bin/Release/net9.0/linux-x64/publish .
-    
-    - name: Compress artifact
+
+    - name: Compress artifact (Windows)
       if: matrix.os == 'windows-latest'
       run: 7z a p3-rec-win-x64.zip .\p3-rec\bin\Release\net9.0\win-x64\publish\*
 
@@ -42,46 +42,24 @@ jobs:
   release:
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
     - uses: actions/download-artifact@v4
       with:
         name: p3-rec-windows-latest
         path: .
-        
+
     - uses: actions/download-artifact@v4
       with:
         name: p3-rec-ubuntu-latest
         path: .
 
     - name: Create Release
-      id: create_release
-      uses: actions/create-release@v1
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      uses: softprops/action-gh-release@v2
       with:
         tag_name: ${{ github.run_number }}
-        release_name: Release ${{ github.run_number }}
-        draft: false
-        prerelease: false
-
-    - name: Upload Release Asset (Linux)
-      id: upload-release-asset-linux
-      uses: actions/upload-release-asset@v1
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      with:
-        upload_url: ${{ steps.create_release.outputs.upload_url }}
-        asset_path: ./p3-rec-linux-x64.tar.gz
-        asset_name: p3-rec-linux-x64.tar.gz
-        asset_content_type: application/octet-stream
-
-    - name: Upload Release Asset (Windows)
-      id: upload-release-asset-windows
-      uses: actions/upload-release-asset@v1
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      with:
-        upload_url: ${{ steps.create_release.outputs.upload_url }}
-        asset_path: ./p3-rec-win-x64.zip
-        asset_name: p3-rec-win-x64.zip
-        asset_content_type: application/zip
+        name: Release ${{ github.run_number }}
+        files: |
+          p3-rec-linux-x64.tar.gz
+          p3-rec-win-x64.zip

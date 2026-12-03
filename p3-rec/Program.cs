@@ -14,8 +14,8 @@ string[] allowedCourses = ["P3A", "P3Z"];
 string? course = ParseCourseArgument(args, allowedCourses);
 if (course is null)
 {
-    AnsiConsole.MarkupLine("[bold red]Invalid or missing course argument.[/]");
-    AnsiConsole.MarkupLine("Usage: [bold]p3-rec <P3A|P3Z>[/] or [bold]p3-rec --course <P3A|P3Z>[/]");
+    SafeMarkupLine("[bold red]Invalid or missing course argument.[/]");
+    SafeMarkupLine("Usage: [bold]p3-rec <P3A|P3Z>[/] or [bold]p3-rec --course <P3A|P3Z>[/]");
     return 1;
 }
 
@@ -30,12 +30,12 @@ using var httpClient = new HttpClient
 CreateRecordingResponse recording;
 try
 {
-    AnsiConsole.MarkupLine("[grey]Initializing recording session...[/]");
+    SafeMarkupLine("[grey]Initializing recording session...[/]");
     recording = await CreateRecordingAsync(httpClient, username, course, hostname);
 }
 catch (Exception ex)
 {
-    AnsiConsole.MarkupLine($"[bold red]Failed to initialize recording:[/] {Markup.Escape(ex.Message)}");
+    SafeMarkupLine($"[bold red]Failed to initialize recording:[/] {Markup.Escape(ex.Message)}");
     return 1;
 }
 
@@ -46,46 +46,100 @@ try
 }
 catch (PlatformNotSupportedException ex)
 {
-    AnsiConsole.MarkupLine($"[bold red]{Markup.Escape(ex.Message)}[/]");
+    SafeMarkupLine($"[bold red]{Markup.Escape(ex.Message)}[/]");
     await TryFinalizeRecordingAsync(httpClient, recording.Filename, recording.Token);
     return 1;
 }
 
 int exitCode = 0;
+using var shutdownComplete = new ManualResetEventSlim(false);
+Process? ffmpeg = null;
+int stopRequested = 0;
+
+void RequestStop()
+{
+    if (Interlocked.Exchange(ref stopRequested, 1) != 0)
+    {
+        return;
+    }
+
+    var proc = ffmpeg;
+    if (proc is null)
+    {
+        return;
+    }
+
+    try
+    {
+        if (!proc.HasExited)
+        {
+            proc.StandardInput.Write('q');
+            proc.StandardInput.Flush();
+        }
+    }
+    catch
+    {
+        // Process may already be exiting; fallback kill happens in EnsureFFmpegStopped.
+    }
+}
+
+void EnsureFFmpegStopped()
+{
+    var proc = ffmpeg;
+    if (proc is null)
+    {
+        return;
+    }
+
+    try
+    {
+        if (!proc.HasExited)
+        {
+            RequestStop();
+            if (!proc.WaitForExit(3000))
+            {
+                proc.Kill(entireProcessTree: true);
+                proc.WaitForExit(2000);
+            }
+        }
+    }
+    catch
+    {
+        // Ignore if process already exited or was disposed.
+    }
+}
+
+// Keep delegate rooted for the lifetime of the registration on Windows.
+WindowsConsoleNative.ConsoleCtrlHandler? winCtrlHandler = null;
+if (OperatingSystem.IsWindows())
+{
+    winCtrlHandler = ctrlType =>
+    {
+        // CTRL_CLOSE_EVENT (2), CTRL_LOGOFF_EVENT (5), CTRL_SHUTDOWN_EVENT (6)
+        if (ctrlType is 2 or 5 or 6)
+        {
+            RequestStop();
+            // Windows terminates the process shortly after this handler returns,
+            // so wait briefly for ffmpeg to stop and finalize_recording.php to complete.
+            shutdownComplete.Wait(TimeSpan.FromSeconds(4.5));
+            return true;
+        }
+        return false;
+    };
+    WindowsConsoleNative.SetConsoleCtrlHandler(winCtrlHandler, true);
+}
 
 try
 {
     if (!File.Exists(recordingPath))
     {
-        AnsiConsole.MarkupLine($"[bold red]Recording file not accessible at:[/] {Markup.Escape(recordingPath)}");
-        AnsiConsole.MarkupLine("[yellow]Check that the Samba share is mounted and accessible.[/]");
+        SafeMarkupLine($"[bold red]Recording file not accessible at:[/] {Markup.Escape(recordingPath)}");
+        SafeMarkupLine("[yellow]Check that the Samba share is mounted and accessible.[/]");
         return 1;
     }
 
     var ffmpegErrors = new ConcurrentQueue<string>();
-    using Process ffmpeg = StartFFmpeg(recordingPath, ffmpegErrors);
-
-    int stopRequested = 0;
-    void RequestStop()
-    {
-        if (Interlocked.Exchange(ref stopRequested, 1) != 0)
-        {
-            return;
-        }
-
-        try
-        {
-            if (!ffmpeg.HasExited)
-            {
-                ffmpeg.StandardInput.Write('q');
-                ffmpeg.StandardInput.Flush();
-            }
-        }
-        catch
-        {
-            // Process may already be exiting; fallback kill happens below if needed.
-        }
-    }
+    ffmpeg = StartFFmpeg(recordingPath, ffmpegErrors);
 
     ConsoleCancelEventHandler cancelHandler = (_, e) =>
     {
@@ -114,37 +168,44 @@ try
 
     try
     {
-        AnsiConsole.Live(BuildStatusLayout(course, username, hostname, recording.Filename, TimeSpan.Zero, stopping: false))
-            .Start(ctx =>
-            {
-                DateTime? stopStartedAt = null;
-
-                while (!ffmpeg.HasExited)
+        try
+        {
+            AnsiConsole.Live(BuildStatusLayout(course, username, hostname, recording.Filename, TimeSpan.Zero, stopping: false))
+                .Start(ctx =>
                 {
-                    bool stopping = Volatile.Read(ref stopRequested) != 0;
-                    if (stopping)
+                    DateTime? stopStartedAt = null;
+
+                    while (!ffmpeg.HasExited)
                     {
-                        stopStartedAt ??= DateTime.UtcNow;
-                        if ((DateTime.UtcNow - stopStartedAt.Value) > TimeSpan.FromSeconds(5))
+                        bool stopping = Volatile.Read(ref stopRequested) != 0;
+                        if (stopping)
                         {
-                            try
+                            stopStartedAt ??= DateTime.UtcNow;
+                            if ((DateTime.UtcNow - stopStartedAt.Value) > TimeSpan.FromSeconds(3))
                             {
-                                ffmpeg.Kill(entireProcessTree: true);
+                                try
+                                {
+                                    ffmpeg.Kill(entireProcessTree: true);
+                                }
+                                catch
+                                {
+                                    // Ignore if process already exited.
+                                }
+                                break;
                             }
-                            catch
-                            {
-                                // Ignore if process already exited.
-                            }
-                            break;
                         }
+
+                        ctx.UpdateTarget(BuildStatusLayout(course, username, hostname, recording.Filename, stopwatch.Elapsed, stopping));
+                        Thread.Sleep(500);
                     }
+                });
+        }
+        catch (IOException)
+        {
+            // Terminal closed (e.g. SIGHUP on Linux); continue to stop ffmpeg and finalize cleanly.
+        }
 
-                    ctx.UpdateTarget(BuildStatusLayout(course, username, hostname, recording.Filename, stopwatch.Elapsed, stopping));
-                    Thread.Sleep(500);
-                }
-            });
-
-        ffmpeg.WaitForExit(5000);
+        EnsureFFmpegStopped();
     }
     finally
     {
@@ -154,29 +215,49 @@ try
     bool stoppedByUser = Volatile.Read(ref stopRequested) != 0;
     if (!stoppedByUser && ffmpeg.ExitCode != 0)
     {
-        AnsiConsole.MarkupLine($"[bold red]ffmpeg exited unexpectedly (code {ffmpeg.ExitCode}).[/]");
+        SafeMarkupLine($"[bold red]ffmpeg exited unexpectedly (code {ffmpeg.ExitCode}).[/]");
         while (ffmpegErrors.TryDequeue(out string? errLine))
         {
-            AnsiConsole.MarkupLine($"[red]{Markup.Escape(errLine)}[/]");
+            SafeMarkupLine($"[red]{Markup.Escape(errLine)}[/]");
         }
         exitCode = 1;
     }
     else
     {
-        AnsiConsole.MarkupLine("[bold green]Recording finished![/]");
+        SafeMarkupLine("[bold green]Recording finished![/]");
     }
 }
 catch (Exception ex)
 {
-    AnsiConsole.MarkupLine($"[bold red]Recording error:[/] {Markup.Escape(ex.Message)}");
+    SafeMarkupLine($"[bold red]Recording error:[/] {Markup.Escape(ex.Message)}");
     exitCode = 1;
 }
 finally
 {
+    EnsureFFmpegStopped();
+    ffmpeg?.Dispose();
     await TryFinalizeRecordingAsync(httpClient, recording.Filename, recording.Token);
+    shutdownComplete.Set();
+
+    if (OperatingSystem.IsWindows() && winCtrlHandler is not null)
+    {
+        WindowsConsoleNative.SetConsoleCtrlHandler(winCtrlHandler, false);
+    }
 }
 
 return exitCode;
+
+static void SafeMarkupLine(string markup)
+{
+    try
+    {
+        AnsiConsole.MarkupLine(markup);
+    }
+    catch (IOException)
+    {
+        // Ignore if stdout is already closed (e.g. terminal closed with X).
+    }
+}
 
 static string? ParseCourseArgument(string[] args, string[] allowedCourses)
 {
@@ -259,6 +340,7 @@ static Process StartFFmpeg(string recordingPath, ConcurrentQueue<string> errorLi
             "-f", "x11grab",
             "-i", display,
             "-c:v", "libx264",
+            "-pix_fmt", "yuv420p",
             "-g", "10",
             "-keyint_min", "10",
             "-preset", "fast",
@@ -276,6 +358,7 @@ static Process StartFFmpeg(string recordingPath, ConcurrentQueue<string> errorLi
             "-f", "gdigrab",
             "-i", "desktop",
             "-c:v", "libx264",
+            "-pix_fmt", "yuv420p",
             "-g", "10",
             "-keyint_min", "10",
             "-preset", "fast",
@@ -421,12 +504,12 @@ static async Task TryFinalizeRecordingAsync(HttpClient client, string filename, 
             }
 
             string err = payload?.Error ?? $"HTTP {(int)response.StatusCode}";
-            AnsiConsole.MarkupLine($"[yellow]Warning: failed to finalize recording on server ({Markup.Escape(err)}).[/]");
+            SafeMarkupLine($"[yellow]Warning: failed to finalize recording on server ({Markup.Escape(err)}).[/]");
         }
     }
     catch (Exception ex)
     {
-        AnsiConsole.MarkupLine($"[yellow]Warning: could not reach server to finalize recording ({Markup.Escape(ex.Message)}).[/]");
+        SafeMarkupLine($"[yellow]Warning: could not reach server to finalize recording ({Markup.Escape(ex.Message)}).[/]");
     }
 }
 
@@ -443,3 +526,12 @@ sealed record FinalizeRecordingResponse(
 [JsonSerializable(typeof(CreateRecordingResponse))]
 [JsonSerializable(typeof(FinalizeRecordingResponse))]
 internal sealed partial class RecordingJsonContext : JsonSerializerContext;
+
+internal static partial class WindowsConsoleNative
+{
+    internal delegate bool ConsoleCtrlHandler(uint ctrlType);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool SetConsoleCtrlHandler(ConsoleCtrlHandler handler, [MarshalAs(UnmanagedType.Bool)] bool add);
+}
