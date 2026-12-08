@@ -1,8 +1,10 @@
-#!/usr/bin/env xdg-open
 [Desktop Entry]
-Name=FairPlay
-Comment=MINI FairPlay system
+Name=FairPlay Recorder
+Comment=MINI FairPlay desktop screen recorder
 Type=Application
 Exec=/home2/samba/hermant/public/p3-rec-linux/p3-rec
+Icon=video-display
+Categories=Education;Utility;
+StartupWMClass=p3-rec
 StartupNotify=false
 Terminal=false

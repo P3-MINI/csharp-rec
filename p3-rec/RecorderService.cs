@@ -1,443 +1,898 @@
-using System.Collections.Concurrent;
-using System.Diagnostics;
-using System.Net;
-using System.Runtime.InteropServices;
-using System.Text.Json;
-using System.Text.Json.Serialization;
-
 namespace p3_rec;
 
-public enum RecorderState
+/// <summary>
+/// Recorder state machine. Acquires recording paths from the SMS API, runs one <see cref="RecordingSession"/>
+/// at a time, and replaces it when it is interrupted, as decided by <see cref="RestartPolicy"/>.
+/// Byte pumping and teardown live in <see cref="RecordingSession"/>; stall detection in <see cref="StallWatchdog{TTarget}"/>.
+/// </summary>
+public sealed class RecorderService : IRecorderService
 {
-    Initializing,
-    Recording,
-    Stopping,
-    Stopped,
-    Error
-}
+    private readonly ISmsApiClient _apiClient;
+    private readonly IHostEnvironment _environment;
+    private readonly RecorderOptions _options;
+    private readonly TimeProvider _timeProvider;
+    private readonly IRecorderDiagnostics _diagnostics;
+    private readonly bool _ownsApiClient;
+    private readonly RecordingSessionFactory _sessionFactory;
+    private readonly RestartPolicy _restartPolicy;
+    private readonly StallWatchdog<RecordingSession> _stallWatchdog;
+    private readonly Debouncer _displayChangeDebouncer;
 
-public sealed class RecorderService : IAsyncDisposable
-{
-    private const string ApiBaseUrl = "https://sms.mini.pw.edu.pl";
-    private const string AllowedLinuxPrefix = "/home2/samba/";
-    private const string AllowedWindowsPrefix = @"\\nonus\teachers\";
+    // Locks, in the order they may nest:
+    //   _lifecycleLock (async) serializes session start/stop/restart; never held while raising StateChanged.
+    //   _controlLock guards the one-shot _startTask/_stopTask.
+    //   _stateLock guards state/snapshot fields and _restartPolicy; held only for short, synchronous updates.
+    // Background work has its own locks inside BackgroundWorkTracker.
+    private readonly Lock _stateLock = new();
+    private readonly Lock _controlLock = new();
+    private readonly SemaphoreSlim _lifecycleLock = new(1, 1);
+    private readonly CancellationTokenSource _stopCts = new();
+    private readonly BackgroundWorkTracker _recoveryWork;
+    private readonly BackgroundWorkTracker _sessionCompletions;
 
-    private readonly HttpClient _httpClient = new() { Timeout = TimeSpan.FromSeconds(15) };
-    private readonly ConcurrentQueue<string> _ffmpegErrors = new();
-    private readonly Stopwatch _stopwatch = new();
+    private long _stateSequence;
+    private RecorderState _state = RecorderState.Initializing;
+    private string _hostname;
+    private string? _errorMessage;
+    private long? _startedTimestamp;
+    private TimeSpan? _stoppedElapsed;
 
-    private Process? _ffmpeg;
-    private FileStream? _outputStream;
-    private Task? _copyTask;
+    private RecordingSession? _session;
+    private long _sessionCounter;
+    private Task? _startTask;
+    private Task? _stopTask;
+    private bool _allBackgroundTasksDrained;
     private int _stopRequested;
     private int _disposed;
 
-    public string Username { get; } = Environment.UserName;
-    public string Hostname { get; private set; } = GetShortHostName();
-    public RecorderState State { get; private set; } = RecorderState.Initializing;
-    public string? ErrorMessage { get; private set; }
-    public TimeSpan Elapsed => _stopwatch.Elapsed;
-
-    public event Action? StateChanged;
-
-    public async Task StartAsync()
+    public RecorderService(
+        ISmsApiClient apiClient,
+        IRecordingStorage storage,
+        IFFmpegRunner ffmpegRunner,
+        IHostEnvironment environment,
+        RecorderOptions? options = null,
+        TimeProvider? timeProvider = null,
+        IRecorderDiagnostics? diagnostics = null,
+        bool ownsApiClient = false)
     {
-        SetState(RecorderState.Initializing);
+        ArgumentNullException.ThrowIfNull(apiClient);
+        ArgumentNullException.ThrowIfNull(storage);
+        ArgumentNullException.ThrowIfNull(ffmpegRunner);
+        ArgumentNullException.ThrowIfNull(environment);
 
-        SmsCreateRecordingResponse recording;
-        try
-        {
-            recording = await CreateRecordingAsync(_httpClient, Username);
-        }
-        catch (Exception ex)
-        {
-            SetError($"Failed to initialize recording: {ex.Message}");
-            return;
-        }
+        _options = options ?? RecorderOptions.Default;
+        _options.Validate();
 
-        if (!string.IsNullOrWhiteSpace(recording.Hostname))
-        {
-            Hostname = recording.Hostname;
-        }
+        _apiClient = apiClient;
+        _environment = environment;
+        _timeProvider = timeProvider ?? TimeProvider.System;
+        _diagnostics = diagnostics ?? NullRecorderDiagnostics.Instance;
+        _ownsApiClient = ownsApiClient;
 
-        string recordingPath;
-        try
-        {
-            recordingPath = GetValidatedRecordingPath(recording.Path);
-        }
-        catch (Exception ex)
-        {
-            SetError(ex.Message);
-            return;
-        }
+        _sessionFactory = new RecordingSessionFactory(
+            storage,
+            ffmpegRunner,
+            environment,
+            _options,
+            _timeProvider,
+            _diagnostics);
+        _restartPolicy = new RestartPolicy(_options);
+        _stallWatchdog = new StallWatchdog<RecordingSession>(
+            _options.StallTimeout,
+            _timeProvider,
+            _diagnostics,
+            GetSessionIfRecording,
+            OnSessionStalled);
+        _displayChangeDebouncer = new Debouncer(_options.DisplayChangeDebounce, _timeProvider);
+        _recoveryWork = new BackgroundWorkTracker("recording recovery handler", _diagnostics, () => IsStopRequested);
+        _sessionCompletions = new BackgroundWorkTracker("copy monitor tasks", _diagnostics, () => IsStopRequested);
 
-        if (!File.Exists(recordingPath))
-        {
-            SetError("Recording storage is not accessible. Check that the network share is mounted.");
-            return;
-        }
+        Username = _environment.Username;
+        _hostname = _environment.Hostname;
+    }
 
-        try
-        {
-            _outputStream = new FileStream(
-                recordingPath,
-                FileMode.Open,
-                FileAccess.Write,
-                FileShare.ReadWrite,
-                bufferSize: 4096,
-                useAsync: true);
+    public string Username { get; }
 
-            _ffmpeg = StartFFmpeg(_ffmpegErrors);
-            _ffmpeg.EnableRaisingEvents = true;
-            _ffmpeg.Exited += OnFFmpegExited;
+    // Convenience views over the snapshot (not part of IRecorderStatus; used by diagnostics and tests).
+    public string Hostname => GetSnapshot().Hostname;
+    public RecorderState State => GetSnapshot().State;
+    public string? ErrorMessage => GetSnapshot().ErrorMessage;
+    public int RestartCount => GetSnapshot().TotalRestartCount;
 
-            _copyTask = CopyAndFlushAsync(_ffmpeg.StandardOutput.BaseStream, _outputStream);
-            _stopwatch.Start();
-            SetState(RecorderState.Recording);
-        }
-        catch (Exception ex)
+    public TimeSpan Elapsed
+    {
+        get
         {
-            await CleanupAsync();
-            SetError($"Failed to start ffmpeg: {ex.Message}");
+            lock (_stateLock)
+            {
+                if (_stoppedElapsed is TimeSpan stopped)
+                {
+                    return stopped;
+                }
+
+                return _startedTimestamp is long started
+                    ? _timeProvider.GetElapsedTime(started)
+                    : TimeSpan.Zero;
+            }
         }
     }
 
-    public async Task StopAsync()
+    public event Action<RecorderStateSnapshot>? StateChanged;
+
+    public RecorderStateSnapshot GetSnapshot()
     {
-        if (Interlocked.Exchange(ref _stopRequested, 1) != 0)
+        lock (_stateLock)
+        {
+            return CreateSnapshotLocked();
+        }
+    }
+
+    public Task StartAsync(CancellationToken cancellationToken = default)
+    {
+        lock (_controlLock)
+        {
+            if (_startTask is not null)
+            {
+                throw new InvalidOperationException("RecorderService.StartAsync can only be called once.");
+            }
+
+            if (IsStopRequested || Volatile.Read(ref _disposed) != 0)
+            {
+                _startTask = Task.CompletedTask;
+                return _startTask;
+            }
+
+            _startTask = StartCoreAsync(cancellationToken);
+            return _startTask;
+        }
+    }
+
+    public Task StopAsync()
+    {
+        lock (_controlLock)
+        {
+            _stopTask ??= StopCoreAsync();
+            return _stopTask;
+        }
+    }
+
+    public void NotifyDisplayConfigurationChanged()
+    {
+        if (!_options.RestartOnDisplayChange || IsStopRequested)
         {
             return;
         }
 
-        if (State == RecorderState.Recording)
+        CancellationToken stopToken;
+        try
         {
-            SetState(RecorderState.Stopping);
+            stopToken = _stopCts.Token;
+        }
+        catch (ObjectDisposedException)
+        {
+            return;
         }
 
-        _stopwatch.Stop();
-        await CleanupAsync();
-
-        if (State != RecorderState.Error)
+        _recoveryWork.TryRun(async () =>
         {
-            SetState(RecorderState.Stopped);
-        }
+            // Bursts of RandR/monitor events collapse into a single capture restart.
+            if (await _displayChangeDebouncer.WaitAsync(stopToken).ConfigureAwait(false) &&
+                Volatile.Read(ref _session) is RecordingSession session)
+            {
+                await HandleSessionInterruptionAsync(session, SessionInterruption.DisplayChanged, null)
+                    .ConfigureAwait(false);
+            }
+        });
     }
 
     public async ValueTask DisposeAsync()
     {
+        await StopAsync().ConfigureAwait(false);
+
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
         {
             return;
         }
 
-        await StopAsync();
-        _httpClient.Dispose();
+        _displayChangeDebouncer.Dispose();
+        _stopCts.Dispose();
+        if (_allBackgroundTasksDrained)
+        {
+            _lifecycleLock.Dispose();
+        }
+
+        if (_ownsApiClient && _apiClient is IDisposable disposableApi)
+        {
+            disposableApi.Dispose();
+        }
     }
 
-    private void OnFFmpegExited(object? sender, EventArgs e)
+    private bool IsStopRequested => Volatile.Read(ref _stopRequested) != 0;
+
+    // ---------------------------------------------------------------- start / stop
+
+    private async Task StartCoreAsync(CancellationToken cancellationToken)
     {
-        if (Volatile.Read(ref _stopRequested) != 0)
+        using CancellationTokenSource linkedCts = CreateLinkedStopTokenSource(cancellationToken);
+        if (linkedCts.IsCancellationRequested || IsStopRequested)
         {
             return;
         }
 
-        _stopwatch.Stop();
-        int code = 0;
+        if (TransitionStateIfActive(RecorderState.Initializing) is not RecorderStateSnapshot initSnap)
+        {
+            return;
+        }
+
+        NotifyStateChanged(initSnap);
+
+        // Pre-flight environment validation (e.g., Wayland/DISPLAY) before creating an unused server file.
+        string? envError = _sessionFactory.ValidateEnvironment();
+        if (!string.IsNullOrWhiteSpace(envError))
+        {
+            _diagnostics.Warn("Environment pre-flight validation failed.");
+            NotifyIfNotNull(TransitionToErrorIfActive(envError));
+            return;
+        }
+
+        (string? recordingPath, string? initError, bool canceled) = await AcquireRecordingPathAsync(
+            isRestart: false,
+            linkedCts.Token).ConfigureAwait(false);
+
+        if (canceled || IsStopRequested)
+        {
+            return;
+        }
+
+        if (initError is not null || recordingPath is null)
+        {
+            NotifyIfNotNull(TransitionToErrorIfActive(initError ?? "Failed to initialize recording."));
+            return;
+        }
+
+        RecorderStateSnapshot? snapshotToNotify;
+        await _lifecycleLock.WaitAsync(CancellationToken.None).ConfigureAwait(false);
         try
         {
-            code = _ffmpeg?.ExitCode ?? 0;
+            if (IsStopRequested || linkedCts.IsCancellationRequested)
+            {
+                return;
+            }
+
+            (string? startError, RecorderStateSnapshot? startedSnap) = await StartSessionLockedAsync(
+                recordingPath,
+                startClock: true,
+                linkedCts.Token).ConfigureAwait(false);
+
+            snapshotToNotify = startError is not null ? TransitionToErrorIfActive(startError) : startedSnap;
+
+            if (startError is null && startedSnap is not null)
+            {
+                StartStallWatchdog();
+            }
+        }
+        finally
+        {
+            _lifecycleLock.Release();
+        }
+
+        NotifyIfNotNull(snapshotToNotify);
+    }
+
+    private async Task StopCoreAsync()
+    {
+        Interlocked.Exchange(ref _stopRequested, 1);
+        _recoveryWork.Close();
+
+        try
+        {
+            await _stopCts.CancelAsync().ConfigureAwait(false);
+        }
+        catch (ObjectDisposedException)
+        {
+            // Ignore if already disposed.
+        }
+
+        RecorderStateSnapshot? stoppingSnap;
+        lock (_stateLock)
+        {
+            stoppingSnap = TryTransitionLocked(RecorderState.Stopping);
+        }
+
+        NotifyIfNotNull(stoppingSnap);
+
+        Task? startToAwait;
+        lock (_controlLock)
+        {
+            startToAwait = _startTask;
+        }
+
+        await AwaitIgnoringErrorsAsync(startToAwait).ConfigureAwait(false);
+        await _recoveryWork.WhenAll().ConfigureAwait(false);
+
+        RecorderStateSnapshot? finalSnap = null;
+        bool copyTimedOut;
+        await _lifecycleLock.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+        try
+        {
+            StopClock();
+            copyTimedOut = await StopCurrentSessionLockedAsync().ConfigureAwait(false);
+
+            lock (_stateLock)
+            {
+                finalSnap = TryTransitionLocked(RecorderState.Stopped);
+            }
+        }
+        finally
+        {
+            _lifecycleLock.Release();
+        }
+
+        // Bounded drain so a hung SMB write never wedges shutdown.
+        TimeSpan sessionDrainWait = copyTimedOut ? TimeSpan.FromMilliseconds(250) : _options.CopyDrainTimeout;
+        bool drained = await _sessionCompletions.DrainAsync(sessionDrainWait, _timeProvider).ConfigureAwait(false);
+
+        try
+        {
+            await _stallWatchdog.Completion.WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
         }
         catch
         {
-            // Ignore if process already disposed.
+            drained = false;
         }
 
-        if (code != 0)
+        _allBackgroundTasksDrained = drained;
+
+        if (finalSnap is not null)
         {
-            var err = _ffmpegErrors.TryDequeue(out string? first) ? first : $"Exit code {code}";
-            SetError($"ffmpeg exited unexpectedly: {err}");
-        }
-        else
-        {
-            SetState(RecorderState.Stopped);
+            _diagnostics.Info("Recording stopped cleanly.");
+            NotifyStateChanged(finalSnap);
         }
     }
 
-    private async Task CleanupAsync()
-    {
-        var proc = _ffmpeg;
-        if (proc is not null)
-        {
-            try
-            {
-                if (!proc.HasExited)
-                {
-                    try
-                    {
-                        proc.StandardInput.Write('q');
-                        proc.StandardInput.Flush();
-                    }
-                    catch
-                    {
-                        // Ignore stdin write error.
-                    }
+    // ---------------------------------------------------------------- sessions
 
-                    if (!proc.WaitForExit(3000))
-                    {
-                        proc.Kill(entireProcessTree: true);
-                        proc.WaitForExit(2000);
-                    }
+    private async Task<(string? Path, string? Error, bool Canceled)> AcquireRecordingPathAsync(
+        bool isRestart,
+        CancellationToken cancellationToken)
+    {
+        SmsCreateRecordingResponse recording;
+        try
+        {
+            _diagnostics.Info(isRestart ? "Requesting new recording segment from SMS API." : "Initializing recording via SMS API.");
+            recording = await _apiClient
+                .CreateRecordingAsync(Username, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested || IsStopRequested)
+        {
+            return (null, null, true);
+        }
+        catch (SmsApiException ex) when (ex.Kind == SmsApiFailureKind.Timeout)
+        {
+            _diagnostics.Warn($"SMS API request timed out ({(isRestart ? "restart" : "init")}).");
+            string prefix = isRestart ? "Failed to reconnect to recording server" : "Failed to connect to recording server";
+            return (null, $"{prefix}: {ex.Message}", false);
+        }
+        catch (SmsApiException ex) when (ex.Kind == SmsApiFailureKind.Network)
+        {
+            _diagnostics.Error("SMS API network failure.", ex);
+            string prefix = isRestart ? "Failed to reconnect to recording server" : "Failed to connect to recording server";
+            return (null, $"{prefix}. Check network connection ({ex.Message}).", false);
+        }
+        catch (SmsApiException ex)
+        {
+            _diagnostics.Error($"SMS API call failed ({ex.Kind}).", ex);
+            string prefix = isRestart ? "Failed to re-initialize recording" : "Failed to initialize recording";
+            return (null, $"{prefix}: {ex.Message}", false);
+        }
+        catch (Exception ex)
+        {
+            // Unknown failures may carry internal details (paths, parameter names); never show their text.
+            _diagnostics.Error("SMS API call failed unexpectedly.", ex);
+            string prefix = isRestart ? "Failed to re-initialize recording" : "Failed to initialize recording";
+            return (null, $"{prefix}. Please tell your TA (details are in the log).", false);
+        }
+
+        if (!string.IsNullOrWhiteSpace(recording.Hostname))
+        {
+            lock (_stateLock)
+            {
+                _hostname = recording.Hostname;
+            }
+        }
+
+        try
+        {
+            string validatedPath = RecorderPathValidator.Validate(
+                recording.Path,
+                _environment.Platform,
+                _options,
+                recording.Filename);
+            return (validatedPath, null, false);
+        }
+        catch (RecordingPathRejectedException ex)
+        {
+            _diagnostics.Warn("Recording path validation rejected server response.");
+            return (null, ex.Message, false);
+        }
+        catch (Exception ex)
+        {
+            _diagnostics.Error("Recording path validation failed unexpectedly.", ex);
+            return (null, "The recording server returned an unusable recording location. Please tell your TA.", false);
+        }
+    }
+
+    /// <summary>Starts a session and transitions to Recording. Caller holds <see cref="_lifecycleLock"/>.</summary>
+    private async Task<(string? Error, RecorderStateSnapshot? Snapshot)> StartSessionLockedAsync(
+        string recordingPath,
+        bool startClock,
+        CancellationToken cancellationToken)
+    {
+        long sessionId = Interlocked.Increment(ref _sessionCounter);
+        SessionStartResult result = await _sessionFactory
+            .StartAsync(sessionId, recordingPath, OnSessionInterrupted, cancellationToken)
+            .ConfigureAwait(false);
+
+        if (result.Status != SessionStartStatus.Started || result.Session is not RecordingSession session)
+        {
+            // Failed → error message for the caller; Canceled → (null, null), the caller is stopping.
+            return (result.Status == SessionStartStatus.Failed ? result.Error : null, null);
+        }
+
+        Volatile.Write(ref _session, session);
+        _sessionCompletions.Track(session.Completion);
+
+        RecorderStateSnapshot? snapshot = null;
+        lock (_stateLock)
+        {
+            if (CanTransition(_state, RecorderState.Recording) && !IsStopRequested)
+            {
+                if (startClock)
+                {
+                    _startedTimestamp = _timeProvider.GetTimestamp();
+                    _stoppedElapsed = null;
+                }
+
+                _errorMessage = null;
+                snapshot = TryTransitionLocked(RecorderState.Recording);
+            }
+        }
+
+        if (snapshot is null)
+        {
+            await StopCurrentSessionLockedAsync().ConfigureAwait(false);
+            return (null, null);
+        }
+
+        _diagnostics.Info($"Recording started (session #{sessionId}).");
+        return (null, snapshot);
+    }
+
+    /// <summary>Detaches and stops the current session. Caller holds <see cref="_lifecycleLock"/>.</summary>
+    private async Task<bool> StopCurrentSessionLockedAsync(bool forceKill = false)
+    {
+        RecordingSession? session = Interlocked.Exchange(ref _session, null);
+        return session is not null && await session.StopAsync(forceKill).ConfigureAwait(false);
+    }
+
+    // ---------------------------------------------------------------- recovery
+
+    private void OnSessionInterrupted(RecordingSession session, SessionInterruption kind, Exception? exception) =>
+        _recoveryWork.TryRun(() => HandleSessionInterruptionAsync(session, kind, exception));
+
+    private RecordingSession? GetSessionIfRecording()
+    {
+        lock (_stateLock)
+        {
+            if (_state != RecorderState.Recording)
+            {
+                return null;
+            }
+        }
+
+        return Volatile.Read(ref _session);
+    }
+
+    private void OnSessionStalled(RecordingSession session) =>
+        OnSessionInterrupted(session, SessionInterruption.Stalled, null);
+
+    private void StartStallWatchdog()
+    {
+        if (IsStopRequested)
+        {
+            return;
+        }
+
+        try
+        {
+            _stallWatchdog.Start(_stopCts.Token);
+        }
+        catch (ObjectDisposedException)
+        {
+            // Recorder already disposed.
+        }
+    }
+
+    /// <summary>
+    /// Single recovery path for every way a running session can end: ffmpeg exit, storage write failure,
+    /// stalled output, or a planned restart after a display change. Ignores sessions that are no longer current.
+    /// </summary>
+    private async Task HandleSessionInterruptionAsync(
+        RecordingSession session,
+        SessionInterruption kind,
+        Exception? exception)
+    {
+        bool countsAsFailure = kind != SessionInterruption.DisplayChanged;
+        string lastFailure;
+        RecorderStateSnapshot? immediateErrorSnap = null;
+
+        try
+        {
+            await _lifecycleLock.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (ObjectDisposedException)
+        {
+            return;
+        }
+
+        try
+        {
+            if (!CanRecover() || !ReferenceEquals(session, Volatile.Read(ref _session)))
+            {
+                return;
+            }
+
+            lastFailure = await DescribeInterruptionAsync(session, kind, exception).ConfigureAwait(false);
+
+            // Planned restarts (display change) also end a long, healthy session: keep its stability credit.
+            lock (_stateLock)
+            {
+                _restartPolicy.OnSessionEnded(session.Uptime);
+            }
+
+            // Stalled or failed writes cannot drain; kill ffmpeg instead of waiting for a graceful 'q'.
+            await StopCurrentSessionLockedAsync(
+                forceKill: kind is SessionInterruption.Stalled or SessionInterruption.StorageWriteFailed)
+                .ConfigureAwait(false);
+
+            if (countsAsFailure)
+            {
+                bool exhausted;
+                int totalAttempts;
+                lock (_stateLock)
+                {
+                    exhausted = _restartPolicy.IsExhausted;
+                    totalAttempts = _restartPolicy.TotalRestarts;
+                }
+
+                if (exhausted)
+                {
+                    StopClock();
+                    immediateErrorSnap = TransitionToErrorIfActive(FormatExhaustedRestartMessage(lastFailure, totalAttempts));
                 }
             }
-            catch
-            {
-                // Ignore if already exited or disposed.
-            }
+        }
+        finally
+        {
+            _lifecycleLock.Release();
         }
 
-        if (_copyTask is not null)
+        if (immediateErrorSnap is not null)
         {
+            NotifyStateChanged(immediateErrorSnap);
+            return;
+        }
+
+        await RunRestartLoopAsync(lastFailure, plannedFirstAttempt: !countsAsFailure).ConfigureAwait(false);
+    }
+
+    private async Task<string> DescribeInterruptionAsync(
+        RecordingSession session,
+        SessionInterruption kind,
+        Exception? exception)
+    {
+        switch (kind)
+        {
+            case SessionInterruption.FFmpegExited:
+                _diagnostics.Warn($"ffmpeg exited abruptly (exit code {session.ExitCode}).");
+                return await session.DescribeExitAsync().ConfigureAwait(false);
+
+            case SessionInterruption.StorageWriteFailed:
+                _diagnostics.Error($"Recording storage write failed (session #{session.Id}).", exception);
+                return "Recording storage write failed. Check that the network share is still connected.";
+
+            case SessionInterruption.Stalled:
+            {
+                int seconds = (int)Math.Ceiling(_options.StallTimeout.TotalSeconds);
+                _diagnostics.Warn($"Recording stalled: no data written for {seconds}s (session #{session.Id}).");
+                return $"Recording stalled: no video data was saved for {seconds} seconds. Check that the network share is still connected.";
+            }
+
+            default:
+                _diagnostics.Info($"Display configuration changed; restarting capture (session #{session.Id}).");
+                return "Failed to restart recording after a display configuration change.";
+        }
+    }
+
+    private async Task RunRestartLoopAsync(string lastFailure, bool plannedFirstAttempt)
+    {
+        bool plannedAttempt = plannedFirstAttempt;
+        while (!IsStopRequested)
+        {
+            int consecutiveAttempt = 0;
+            RecorderStateSnapshot restartingSnap;
+
+            lock (_stateLock)
+            {
+                if (IsStopRequested || !CanTransition(_state, RecorderState.Restarting))
+                {
+                    return;
+                }
+
+                // A planned restart (display change) is not a failure: no attempt consumed, no backoff.
+                if (!plannedAttempt && !_restartPolicy.TryBeginAttempt(out consecutiveAttempt))
+                {
+                    break;
+                }
+
+                restartingSnap = TryTransitionLocked(RecorderState.Restarting, isPlannedRestart: plannedAttempt)!;
+            }
+
+            NotifyStateChanged(restartingSnap);
+            plannedAttempt = false;
+
+            TimeSpan delay = _restartPolicy.GetBackoffDelay(consecutiveAttempt);
+            if (delay > TimeSpan.Zero)
+            {
+                try
+                {
+                    await Task.Delay(delay, _timeProvider, _stopCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+            }
+
+            if (!CanRecover())
+            {
+                return;
+            }
+
+            (string? newPath, string? initError, bool canceled) = await AcquireRecordingPathAsync(
+                isRestart: true,
+                _stopCts.Token).ConfigureAwait(false);
+
+            if (canceled || IsStopRequested)
+            {
+                return;
+            }
+
+            if (initError is not null || newPath is null)
+            {
+                lastFailure = initError ?? "Failed to re-initialize recording.";
+                continue;
+            }
+
+            RecorderStateSnapshot? restartedSnap;
+            await _lifecycleLock.WaitAsync(CancellationToken.None).ConfigureAwait(false);
             try
             {
-                await _copyTask;
+                if (!CanRecover())
+                {
+                    return;
+                }
+
+                (string? startError, RecorderStateSnapshot? snap) = await StartSessionLockedAsync(
+                    newPath,
+                    startClock: false,
+                    _stopCts.Token).ConfigureAwait(false);
+
+                if (startError is not null)
+                {
+                    lastFailure = startError;
+                    continue;
+                }
+
+                if (snap is null)
+                {
+                    return;
+                }
+
+                restartedSnap = snap;
             }
-            catch
+            finally
             {
-                // Ignore stream copy errors during teardown.
+                _lifecycleLock.Release();
             }
-            _copyTask = null;
+
+            NotifyStateChanged(restartedSnap);
+            return;
         }
 
-        if (_outputStream is not null)
-        {
-            try
-            {
-                await _outputStream.FlushAsync();
-                await _outputStream.DisposeAsync();
-            }
-            catch
-            {
-                // Ignore flush/close errors during teardown.
-            }
-            _outputStream = null;
-        }
-
-        if (_ffmpeg is not null)
-        {
-            _ffmpeg.Exited -= OnFFmpegExited;
-            _ffmpeg.Dispose();
-            _ffmpeg = null;
-        }
-    }
-
-    private void SetState(RecorderState state)
-    {
-        State = state;
-        StateChanged?.Invoke();
-    }
-
-    private void SetError(string message)
-    {
-        ErrorMessage = message;
-        State = RecorderState.Error;
-        StateChanged?.Invoke();
-    }
-
-    private static async Task CopyAndFlushAsync(Stream source, FileStream destination)
-    {
-        byte[] buffer = new byte[16 * 1024];
-        int bytesRead;
-        while ((bytesRead = await source.ReadAsync(buffer)) > 0)
-        {
-            await destination.WriteAsync(buffer.AsMemory(0, bytesRead));
-            await destination.FlushAsync();
-        }
-    }
-
-    private static string GetShortHostName()
-    {
-        string raw;
+        RecorderStateSnapshot? exhaustedSnap;
+        await _lifecycleLock.WaitAsync(CancellationToken.None).ConfigureAwait(false);
         try
         {
-            raw = Dns.GetHostName();
+            if (!CanRecover())
+            {
+                return;
+            }
+
+            StopClock();
+            exhaustedSnap = TransitionToErrorIfActive(FormatExhaustedRestartMessage(lastFailure, RestartCount));
+        }
+        finally
+        {
+            _lifecycleLock.Release();
+        }
+
+        NotifyIfNotNull(exhaustedSnap);
+    }
+
+    private bool CanRecover()
+    {
+        lock (_stateLock)
+        {
+            return !IsStopRequested && IsActive(_state);
+        }
+    }
+
+    // ---------------------------------------------------------------- state
+
+    private void StopClock()
+    {
+        lock (_stateLock)
+        {
+            if (_startedTimestamp is long started && _stoppedElapsed is null)
+            {
+                _stoppedElapsed = _timeProvider.GetElapsedTime(started);
+            }
+        }
+    }
+
+    private static bool IsActive(RecorderState state) =>
+        state is RecorderState.Initializing or RecorderState.Recording or RecorderState.Restarting;
+
+    /// <summary>
+    /// The recorder's state machine in one place:
+    /// <list type="bullet">
+    /// <item>Initializing → Initializing (start re-announces), Recording, Restarting, Error, Stopping</item>
+    /// <item>Recording ⇄ Restarting, and either → Error or Stopping</item>
+    /// <item>Error → Error only (a newer failure replaces the message): it stays on screen until the app exits</item>
+    /// <item>Stopping → Stopped; Stopped is final</item>
+    /// </list>
+    /// </summary>
+    internal static bool CanTransition(RecorderState from, RecorderState to) => to switch
+    {
+        RecorderState.Initializing => from == RecorderState.Initializing,
+        RecorderState.Recording or RecorderState.Restarting or RecorderState.Stopping => IsActive(from),
+        RecorderState.Error => IsActive(from) || from == RecorderState.Error,
+        RecorderState.Stopped => from is not (RecorderState.Stopped or RecorderState.Error),
+        _ => false
+    };
+
+    /// <summary>
+    /// Moves to <paramref name="to"/> when the table allows it. Once stop was requested only Stopping/Stopped
+    /// are allowed. Caller holds <see cref="_stateLock"/>; returns the snapshot to publish, or null.
+    /// </summary>
+    private RecorderStateSnapshot? TryTransitionLocked(RecorderState to, bool isPlannedRestart = false)
+    {
+        bool stopGated = to is not (RecorderState.Stopping or RecorderState.Stopped);
+        if ((stopGated && IsStopRequested) || !CanTransition(_state, to))
+        {
+            return null;
+        }
+
+        _state = to;
+        _stateSequence++;
+        return CreateSnapshotLocked(isPlannedRestart);
+    }
+
+    private RecorderStateSnapshot? TransitionStateIfActive(RecorderState newState)
+    {
+        lock (_stateLock)
+        {
+            return TryTransitionLocked(newState);
+        }
+    }
+
+    private RecorderStateSnapshot? TransitionToErrorIfActive(string message)
+    {
+        lock (_stateLock)
+        {
+            if (IsStopRequested || !CanTransition(_state, RecorderState.Error))
+            {
+                return null;
+            }
+
+            _errorMessage = message;
+            return TryTransitionLocked(RecorderState.Error);
+        }
+    }
+
+    private RecorderStateSnapshot CreateSnapshotLocked(bool isPlannedRestart = false) =>
+        new(
+            _stateSequence,
+            _state,
+            _hostname,
+            isPlannedRestart ? 0 : _restartPolicy.ConsecutiveFailures,
+            _restartPolicy.MaxConsecutiveAttempts,
+            _restartPolicy.TotalRestarts,
+            _errorMessage,
+            isPlannedRestart);
+
+    private void NotifyIfNotNull(RecorderStateSnapshot? snapshot)
+    {
+        if (snapshot is not null)
+        {
+            NotifyStateChanged(snapshot);
+        }
+    }
+
+    private void NotifyStateChanged(RecorderStateSnapshot snapshot)
+    {
+        Action<RecorderStateSnapshot>? handlers = StateChanged;
+        if (handlers is null)
+        {
+            return;
+        }
+
+        foreach (Delegate d in handlers.GetInvocationList())
+        {
+            try
+            {
+                ((Action<RecorderStateSnapshot>)d)(snapshot);
+            }
+            catch (Exception ex)
+            {
+                _diagnostics.Error("StateChanged subscriber threw an exception.", ex);
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- helpers
+
+    private CancellationTokenSource CreateLinkedStopTokenSource(CancellationToken cancellationToken)
+    {
+        try
+        {
+            return CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _stopCts.Token);
+        }
+        catch (ObjectDisposedException)
+        {
+            var canceled = new CancellationTokenSource();
+            canceled.Cancel();
+            return canceled;
+        }
+    }
+
+    private static async Task AwaitIgnoringErrorsAsync(Task? task)
+    {
+        if (task is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await task.ConfigureAwait(false);
         }
         catch
         {
-            raw = Environment.MachineName;
+            // The awaited work handles and reports its own errors.
         }
-
-        if (string.IsNullOrWhiteSpace(raw))
-        {
-            raw = Environment.MachineName;
-        }
-
-        int dotIndex = raw.IndexOf('.');
-        string shortName = dotIndex >= 0 ? raw[..dotIndex] : raw;
-        return shortName.Trim().ToLowerInvariant();
     }
 
-    private static string GetValidatedRecordingPath(SmsRecordingPaths? paths)
+    private static string FormatExhaustedRestartMessage(string lastFailure, int attempts)
     {
-        if (paths is null)
+        if (attempts <= 0)
         {
-            throw new InvalidOperationException("Server response did not include recording paths.");
+            return lastFailure;
         }
 
-        if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
-        {
-            string? linuxPath = paths.Linux;
-            if (string.IsNullOrWhiteSpace(linuxPath) ||
-                !linuxPath.StartsWith(AllowedLinuxPrefix, StringComparison.Ordinal) ||
-                linuxPath.Contains("..", StringComparison.Ordinal))
-            {
-                throw new InvalidOperationException("Server returned an invalid Linux recording path.");
-            }
-            return linuxPath;
-        }
-
-        if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
-        {
-            string? winPath = paths.Windows;
-            if (string.IsNullOrWhiteSpace(winPath) ||
-                !winPath.StartsWith(AllowedWindowsPrefix, StringComparison.OrdinalIgnoreCase) ||
-                winPath.Contains("..", StringComparison.Ordinal))
-            {
-                throw new InvalidOperationException("Server returned an invalid Windows recording path.");
-            }
-            return winPath;
-        }
-
-        throw new PlatformNotSupportedException("Unsupported operating system. Only Linux and Windows are supported.");
-    }
-
-    private static Process StartFFmpeg(ConcurrentQueue<string> errorLines)
-    {
-        string[] ffmpegArgs;
-
-        if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
-        {
-            string display = Environment.GetEnvironmentVariable("DISPLAY") is { Length: > 0 } envDisplay
-                ? envDisplay
-                : ":0.0";
-
-            ffmpegArgs =
-            [
-                "-framerate", "1",
-                "-f", "x11grab",
-                "-i", display,
-                "-c:v", "libx264",
-                "-pix_fmt", "yuv420p",
-                "-crf", "28",
-                "-tune", "zerolatency",
-                "-g", "10",
-                "-keyint_min", "10",
-                "-preset", "fast",
-                "-flush_packets", "1",
-                "-f", "mpegts",
-                "-loglevel", "error",
-                "pipe:1"
-            ];
-        }
-        else if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
-        {
-            ffmpegArgs =
-            [
-                "-framerate", "1",
-                "-f", "gdigrab",
-                "-i", "desktop",
-                "-c:v", "libx264",
-                "-pix_fmt", "yuv420p",
-                "-crf", "28",
-                "-tune", "zerolatency",
-                "-g", "10",
-                "-keyint_min", "10",
-                "-preset", "fast",
-                "-flush_packets", "1",
-                "-f", "mpegts",
-                "-loglevel", "error",
-                "pipe:1"
-            ];
-        }
-        else
-        {
-            throw new PlatformNotSupportedException("Unsupported operating system. Only Linux and Windows are supported.");
-        }
-
-        var startInfo = new ProcessStartInfo
-        {
-            FileName = "ffmpeg",
-            RedirectStandardInput = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            CreateNoWindow = true
-        };
-
-        foreach (string arg in ffmpegArgs)
-        {
-            startInfo.ArgumentList.Add(arg);
-        }
-
-        var process = new Process { StartInfo = startInfo };
-        process.ErrorDataReceived += (_, e) =>
-        {
-            if (!string.IsNullOrWhiteSpace(e.Data))
-            {
-                errorLines.Enqueue(e.Data);
-            }
-        };
-
-        if (!process.Start())
-        {
-            throw new InvalidOperationException("Failed to start ffmpeg.");
-        }
-
-        process.BeginErrorReadLine();
-        return process;
-    }
-
-    private static async Task<SmsCreateRecordingResponse> CreateRecordingAsync(HttpClient client, string username)
-    {
-        string url = $"{ApiBaseUrl}/create?username={Uri.EscapeDataString(username)}";
-
-        using HttpResponseMessage response = await client.GetAsync(url);
-        string body = await response.Content.ReadAsStringAsync();
-
-        SmsCreateRecordingResponse? payload;
-        try
-        {
-            payload = JsonSerializer.Deserialize(body, RecordingJsonContext.Default.SmsCreateRecordingResponse);
-        }
-        catch (JsonException)
-        {
-            throw new InvalidOperationException($"Unexpected response from server (HTTP {(int)response.StatusCode}).");
-        }
-
-        if (!response.IsSuccessStatusCode)
-        {
-            string errorMessage = payload?.Error ?? $"HTTP {(int)response.StatusCode}";
-            throw new InvalidOperationException(errorMessage);
-        }
-
-        if (payload is null || string.IsNullOrWhiteSpace(payload.Filename) || payload.Path is null)
-        {
-            throw new InvalidOperationException("Server returned an incomplete recording response.");
-        }
-
-        return payload;
+        string noun = attempts == 1 ? "attempt" : "attempts";
+        return $"{lastFailure}{Environment.NewLine}(Failed after {attempts} restart {noun}.)";
     }
 }
-
-sealed record SmsRecordingPaths(
-    [property: JsonPropertyName("windows")] string? Windows,
-    [property: JsonPropertyName("linux")] string? Linux);
-
-sealed record SmsCreateRecordingResponse(
-    [property: JsonPropertyName("ip")] string? Ip,
-    [property: JsonPropertyName("hostname")] string? Hostname,
-    [property: JsonPropertyName("filename")] string? Filename,
-    [property: JsonPropertyName("path")] SmsRecordingPaths? Path,
-    [property: JsonPropertyName("error")] string? Error);
-
-[JsonSerializable(typeof(SmsCreateRecordingResponse))]
-internal sealed partial class RecordingJsonContext : JsonSerializerContext;

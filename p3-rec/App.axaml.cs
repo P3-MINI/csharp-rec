@@ -1,194 +1,329 @@
-using System.Runtime.InteropServices;
+using System.ComponentModel;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Markup.Xaml;
-using Avalonia.Media;
 using Avalonia.Threading;
 
 namespace p3_rec;
 
-public partial class App : Application
+/// <summary>
+/// Application shell: composes the window, tray, border overlay, recorder host and shutdown coordinator,
+/// wires their events together, and performs the UI-thread steps of exiting (<see cref="IExitUi"/>).
+/// </summary>
+public partial class App : Application, IExitUi
 {
-    private RecorderService? _recorder;
-    private MainWindow? _mainWindow;
-    private TrayIcon? _trayIcon;
+    private static readonly TimeSpan MaxExitTeardownWait = TimeSpan.FromSeconds(10);
+
+    private readonly Func<IRecorderService> _recorderFactory;
+    private readonly ISingleInstanceActivator? _singleInstanceActivator;
+    private readonly IHostEnvironment _environment;
+    private readonly IRecorderDiagnostics _diagnostics;
+    private readonly Func<bool> _detectTray;
+    private readonly string? _logFilePath;
+    private readonly bool _isMockMode;
+
     private IClassicDesktopStyleApplicationLifetime? _desktop;
-    private PosixSignalRegistration? _sigTermReg;
-    private PosixSignalRegistration? _sigHupReg;
-    private int _exiting;
+    private RecorderHost? _recorders;
+    private ShutdownCoordinator? _shutdown;
+    private MainWindowViewModel? _viewModel;
+    private MainWindow? _mainWindow;
+    private RecordingBorderOverlay? _borderOverlay;
+    private TrayController? _tray;
+    private PosixExitSignals? _exitSignals;
+    private nint _shutdownBlockHandle;
 
-    private WindowIcon? _iconRecording;
-    private WindowIcon? _iconBusy;
-    private WindowIcon? _iconError;
-    private WindowIcon? _iconStopped;
-
-    public override void Initialize()
+    // Kept for the Avalonia XAML previewer.
+    public App()
+        : this(static () => RecorderCompositionRoot.CreateProduction(), new SystemHostEnvironment())
     {
-        AvaloniaXamlLoader.Load(this);
     }
+
+    internal App(
+        Func<IRecorderService> recorderFactory,
+        IHostEnvironment environment,
+        ISingleInstanceActivator? singleInstanceActivator = null,
+        string? logFilePath = null,
+        bool isMockMode = false,
+        IRecorderDiagnostics? diagnostics = null,
+        Func<bool>? detectTray = null)
+    {
+        ArgumentNullException.ThrowIfNull(recorderFactory);
+        ArgumentNullException.ThrowIfNull(environment);
+        _recorderFactory = recorderFactory;
+        _environment = environment;
+        _diagnostics = diagnostics ?? NullRecorderDiagnostics.Instance;
+        _detectTray = detectTray ?? (() => TrayAvailability.Detect(environment));
+        _singleInstanceActivator = singleInstanceActivator;
+        _logFilePath = logFilePath;
+        _isMockMode = isMockMode;
+    }
+
+    private bool IsExiting => _shutdown?.IsExiting ?? false;
+
+    public override void Initialize() => AvaloniaXamlLoader.Load(this);
 
     public override void OnFrameworkInitializationCompleted()
     {
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {
-            _desktop = desktop;
-            desktop.ShutdownMode = ShutdownMode.OnExplicitShutdown;
-            desktop.ShutdownRequested += OnShutdownRequested;
-
-            _iconRecording = TrayIconGenerator.CreateStatusIcon(Color.Parse("#EF4444"));
-            _iconBusy = TrayIconGenerator.CreateStatusIcon(Color.Parse("#F59E0B"));
-            _iconError = TrayIconGenerator.CreateStatusIcon(Color.Parse("#991B1B"));
-            _iconStopped = TrayIconGenerator.CreateStatusIcon(Color.Parse("#6B7280"));
-
-            _recorder = new RecorderService();
-            _recorder.StateChanged += () => Dispatcher.UIThread.Post(UpdateTrayState);
-
-            _mainWindow = new MainWindow(_recorder, RequestExitAsync)
-            {
-                Icon = _iconBusy
-            };
-            desktop.MainWindow = _mainWindow;
-
-            SetupTrayIcon();
-            SetupPosixSignals();
-
-            _mainWindow.Show();
-            _ = _recorder.StartAsync();
+            ComposeDesktop(desktop);
         }
 
         base.OnFrameworkInitializationCompleted();
     }
 
-    private void SetupTrayIcon()
+    private void ComposeDesktop(IClassicDesktopStyleApplicationLifetime desktop)
     {
-        var showItem = new NativeMenuItem("Show / Hide Window");
-        showItem.Click += (_, _) => ToggleWindow();
+        _desktop = desktop;
+        desktop.ShutdownMode = ShutdownMode.OnExplicitShutdown;
+        desktop.ShutdownRequested += OnShutdownRequested;
 
-        var stopItem = new NativeMenuItem("Stop & Exit");
-        stopItem.Click += async (_, _) => await RequestExitAsync();
+        bool trayAvailable = _detectTray();
+        _diagnostics.Info($"FairPlay {AppMetadata.Version} starting (tray available: {trayAvailable}, mock: {_isMockMode}).");
+        _recorders = new RecorderHost(_recorderFactory);
+        _shutdown = new ShutdownCoordinator(_recorders, this, MaxExitTeardownWait, _diagnostics);
 
-        var menu = new NativeMenu();
-        menu.Add(showItem);
-        menu.Add(new NativeMenuItemSeparator());
-        menu.Add(stopItem);
+        _viewModel = new MainWindowViewModel(
+            _recorders.Current,
+            AvaloniaUiDispatcher.Instance,
+            _environment,
+            trayAvailable,
+            _isMockMode,
+            logFilePath: _logFilePath);
+        _viewModel.PropertyChanged += OnViewModelPropertyChanged;
 
-        _trayIcon = new TrayIcon
+        _mainWindow = new MainWindow(_viewModel, RequestExitAsync, RetryRecordingAsync);
+        _mainWindow.Screens.Changed += OnScreensChanged;
+        _borderOverlay = new RecordingBorderOverlay(_mainWindow);
+        desktop.MainWindow = _mainWindow;
+
+        _tray = new TrayController(
+            this,
+            _mainWindow,
+            _viewModel,
+            () => IsExiting,
+            () => FireAndForgetExit(requireConfirmation: true));
+        _exitSignals = new PosixExitSignals(() => IsExiting, OnExitSignal);
+
+        if (_singleInstanceActivator is not null)
         {
-            Icon = _iconBusy,
-            ToolTipText = "FairPlay — Initializing...",
-            Menu = menu,
-            IsVisible = true
-        };
-        _trayIcon.Clicked += (_, _) => ToggleWindow();
+            _singleInstanceActivator.ActivationRequested += OnActivationRequested;
+            _singleInstanceActivator.StartListening();
+        }
 
-        TrayIcon.SetIcons(this, [_trayIcon]);
+        _mainWindow.Show();
+        _recorders.Start();
     }
 
-    private void SetupPosixSignals()
+    // ---------------------------------------------------------------- event wiring
+
+    private Task RequestExitAsync(bool requireConfirmation) =>
+        _shutdown?.RequestExitAsync(requireConfirmation) ?? Task.CompletedTask;
+
+    private void FireAndForgetExit(bool requireConfirmation) => _ = FireAndForgetExitAsync(requireConfirmation);
+
+    private async Task FireAndForgetExitAsync(bool requireConfirmation)
     {
-        if (OperatingSystem.IsWindows())
+        try
+        {
+            await RequestExitAsync(requireConfirmation);
+        }
+        catch
+        {
+            // The coordinator owns final shutdown.
+        }
+    }
+
+    private void OnExitSignal()
+    {
+        _diagnostics.Info("Termination signal received; exiting gracefully.");
+        try
+        {
+            Dispatcher.UIThread.Post(() => FireAndForgetExit(requireConfirmation: false));
+        }
+        catch
+        {
+            _ = Task.Run(() => FireAndForgetExitAsync(requireConfirmation: false));
+        }
+    }
+
+    private async Task RetryRecordingAsync()
+    {
+        if (_recorders is null || _viewModel is null || IsExiting)
         {
             return;
         }
 
-        _sigTermReg = PosixSignalRegistration.Create(PosixSignal.SIGTERM, ctx =>
+        _diagnostics.Info("Retry requested by the student.");
+        if (!await _recorders.RetryAsync(next => _viewModel?.ReplaceRecorder(next)))
         {
-            ctx.Cancel = true;
-            Dispatcher.UIThread.Post(() => _ = RequestExitAsync());
-        });
-
-        _sigHupReg = PosixSignalRegistration.Create(PosixSignal.SIGHUP, ctx =>
-        {
-            ctx.Cancel = true;
-            Dispatcher.UIThread.Post(() => _ = RequestExitAsync());
-        });
+            _diagnostics.Info("Retry ignored (already retrying or exiting).");
+        }
     }
 
-    private void ToggleWindow()
+    private void OnShutdownRequested(object? sender, ShutdownRequestedEventArgs e) =>
+        _shutdown?.HandleOsShutdownRequested();
+
+    private void OnActivationRequested()
     {
-        if (_mainWindow is null)
+        try
+        {
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (!IsExiting)
+                {
+                    _mainWindow?.RestoreAndFocus();
+                }
+            });
+        }
+        catch
+        {
+            // Ignore if the dispatcher already shut down.
+        }
+    }
+
+    private void OnScreensChanged(object? sender, EventArgs e)
+    {
+        // x11grab/gdigrab fix the capture geometry at startup; restart capture so new monitors are recorded.
+        if (!IsExiting)
+        {
+            _diagnostics.Info("Display configuration changed.");
+            _recorders?.NotifyDisplayConfigurationChanged();
+        }
+    }
+
+    private void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName != nameof(MainWindowViewModel.State) || _borderOverlay is null || _viewModel is null)
         {
             return;
         }
 
-        if (_mainWindow.IsVisible)
+        if (_viewModel.State == RecorderState.Recording && !IsExiting)
         {
-            _mainWindow.Hide();
+            _borderOverlay.Show();
         }
         else
         {
-            _mainWindow.Show();
-            _mainWindow.WindowState = WindowState.Normal;
-            _mainWindow.Activate();
+            _borderOverlay.Hide();
         }
     }
 
-    private void UpdateTrayState()
+    // ---------------------------------------------------------------- IExitUi
+
+    bool IExitUi.RequiresExitConfirmation =>
+        _mainWindow is not null && _viewModel is { RequiresExitConfirmation: true };
+
+    Task<bool> IExitUi.ConfirmExitAsync() =>
+        Dispatcher.UIThread.InvokeAsync(() => _mainWindow?.ConfirmExitAsync() ?? Task.FromResult(false));
+
+    async Task IExitUi.PrepareForExitAsync()
     {
-        if (_trayIcon is null || _recorder is null)
-        {
-            return;
-        }
+        DetachActivation();
+        await Dispatcher.UIThread.InvokeAsync(PrepareUiForExit);
+    }
 
-        (WindowIcon? icon, string tooltip) = _recorder.State switch
+    Task IExitUi.CompleteExitAsync() =>
+        Dispatcher.UIThread.InvokeAsync(() =>
         {
-            RecorderState.Initializing => (_iconBusy, "FairPlay — Initializing..."),
-            RecorderState.Recording => (_iconRecording, "FairPlay — Recording in progress"),
-            RecorderState.Stopping => (_iconBusy, "FairPlay — Stopping..."),
-            RecorderState.Stopped => (_iconStopped, "FairPlay — Stopped"),
-            RecorderState.Error => (_iconError, "FairPlay — Recording error"),
-            _ => (_iconStopped, "FairPlay")
-        };
+            try
+            {
+                ReleaseUi();
+            }
+            catch
+            {
+                // Still request desktop shutdown.
+            }
 
-        _trayIcon.Icon = icon;
-        _trayIcon.ToolTipText = tooltip;
-        if (_mainWindow is not null && icon is not null)
+            _desktop?.Shutdown();
+        }).GetTask();
+
+    void IExitUi.PrepareForOsShutdown()
+    {
+        DetachActivation();
+        PrepareUiForExit();
+
+        // The UI thread is about to block while the recording is saved: tell Windows why, so the
+        // "apps are preventing shutdown" screen explains it instead of showing a frozen window.
+        if (OperatingSystem.IsWindows() && _mainWindow?.TryGetPlatformHandle()?.Handle is nint hwnd && hwnd != nint.Zero)
         {
-            _mainWindow.Icon = icon;
+            try
+            {
+                if (Win32.ShutdownBlockReasonCreate(hwnd, "Saving your exam recording..."))
+                {
+                    _shutdownBlockHandle = hwnd;
+                }
+            }
+            catch
+            {
+                // Best effort.
+            }
         }
     }
 
-    private async Task RequestExitAsync()
+    void IExitUi.ReleaseUi() => ReleaseUi();
+
+    /// <summary>The one UI-side exit preparation shared by user exit and OS shutdown (UI thread).</summary>
+    private void PrepareUiForExit()
     {
-        if (Interlocked.Exchange(ref _exiting, 1) != 0)
+        _borderOverlay?.Hide();
+        _viewModel?.MarkStoppingRequested();
+        if (_mainWindow is not null)
         {
-            return;
+            _mainWindow.CloseConfirmationDialog();
+            _mainWindow.AllowClose = true;
+        }
+    }
+
+    private void DetachActivation()
+    {
+        if (_singleInstanceActivator is not null)
+        {
+            _singleInstanceActivator.ActivationRequested -= OnActivationRequested;
+        }
+    }
+
+    private void ReleaseUi()
+    {
+        if (_viewModel is not null)
+        {
+            _viewModel.PropertyChanged -= OnViewModelPropertyChanged;
+            _viewModel.Dispose();
+            _viewModel = null;
         }
 
-        if (_recorder is not null)
-        {
-            await _recorder.DisposeAsync();
-        }
+        _tray?.Dispose();
+        _tray = null;
 
-        _sigTermReg?.Dispose();
-        _sigHupReg?.Dispose();
+        _borderOverlay?.Dispose();
+        _borderOverlay = null;
 
-        if (_trayIcon is not null)
+        if (_shutdownBlockHandle != nint.Zero)
         {
-            _trayIcon.IsVisible = false;
-            _trayIcon.Dispose();
+            try
+            {
+                Win32.ShutdownBlockReasonDestroy(_shutdownBlockHandle);
+            }
+            catch
+            {
+                // Best effort.
+            }
+
+            _shutdownBlockHandle = nint.Zero;
         }
 
         if (_mainWindow is not null)
         {
+            _mainWindow.Screens.Changed -= OnScreensChanged;
+            _mainWindow.CloseConfirmationDialog();
             _mainWindow.AllowClose = true;
             _mainWindow.Close();
+            _mainWindow = null;
         }
 
-        _desktop?.Shutdown();
-    }
-
-    private void OnShutdownRequested(object? sender, ShutdownRequestedEventArgs e)
-    {
-        if (Interlocked.Exchange(ref _exiting, 1) != 0)
-        {
-            return;
-        }
-
-        _recorder?.DisposeAsync().AsTask().GetAwaiter().GetResult();
-        _sigTermReg?.Dispose();
-        _sigHupReg?.Dispose();
-        _trayIcon?.Dispose();
+        // Last: until the recording is saved, repeated SIGTERM/SIGHUP/SIGINT must not kill the process.
+        _exitSignals?.Dispose();
+        _exitSignals = null;
     }
 }

@@ -1,0 +1,31 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:local="clr-namespace:p3_rec"
+        x:Class="p3_rec.ConfirmExitDialog"
+        x:DataType="local:ExitPrompt"
+        Title="{Binding Title}"
+        Width="400"
+        SizeToContent="Height"
+        CanResize="False"
+        ShowInTaskbar="False"
+        WindowStartupLocation="CenterOwner">
+    <StackPanel Margin="20" Spacing="14">
+        <TextBlock Text="{Binding Heading}"
+                   FontSize="16"
+                   FontWeight="SemiBold"
+                   TextWrapping="Wrap" />
+        <TextBlock Text="{Binding Detail}"
+                   TextWrapping="Wrap"
+                   Opacity="0.85" />
+        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8">
+            <Button Classes="accent"
+                    IsDefault="True"
+                    IsCancel="True"
+                    Content="{Binding KeepLabel}"
+                    Click="OnKeepClick" />
+            <Button Content="{Binding ExitLabel}"
+                    Foreground="{DynamicResource DangerButtonForeground}"
+                    Click="OnExitClick" />
+        </StackPanel>
+    </StackPanel>
+</Window>

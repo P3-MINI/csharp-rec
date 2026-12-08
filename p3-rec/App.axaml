@@ -1,7 +1,26 @@
 <Application xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              x:Class="p3_rec.App"
+             Name="FairPlay Recorder"
              RequestedThemeVariant="Default">
+    <Application.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.ThemeDictionaries>
+                <ResourceDictionary x:Key="Light">
+                    <SolidColorBrush x:Key="ErrorBannerBackground" Color="#1ADC2626" />
+                    <SolidColorBrush x:Key="ErrorBannerBorder" Color="#80DC2626" />
+                    <SolidColorBrush x:Key="ErrorTextBrush" Color="#991B1B" />
+                    <SolidColorBrush x:Key="DangerButtonForeground" Color="#B91C1C" />
+                </ResourceDictionary>
+                <ResourceDictionary x:Key="Dark">
+                    <SolidColorBrush x:Key="ErrorBannerBackground" Color="#2EF87171" />
+                    <SolidColorBrush x:Key="ErrorBannerBorder" Color="#99F87171" />
+                    <SolidColorBrush x:Key="ErrorTextBrush" Color="#FCA5A5" />
+                    <SolidColorBrush x:Key="DangerButtonForeground" Color="#FCA5A5" />
+                </ResourceDictionary>
+            </ResourceDictionary.ThemeDictionaries>
+        </ResourceDictionary>
+    </Application.Resources>
     <Application.Styles>
         <FluentTheme />
     </Application.Styles>
