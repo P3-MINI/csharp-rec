@@ -176,7 +176,8 @@ public partial class App : Application, IExitUi
 
     internal static bool ShouldEnableBorderOverlay(IHostEnvironment environment) =>
         environment.Platform == OSPlatform.Windows ||
-        (environment.Platform == OSPlatform.Linux && !environment.IsWaylandSession());
+        (environment.Platform == OSPlatform.Linux &&
+         !string.IsNullOrWhiteSpace(environment.GetEnvironmentVariable("DISPLAY")));
 
     // ---------------------------------------------------------------- event wiring
 

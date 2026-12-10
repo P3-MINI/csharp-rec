@@ -15,15 +15,27 @@ public sealed class WindowsSingleInstance : SingleInstanceCoordinator
     private const string DefaultBaseName = "FairPlay-p3-rec-SingleInstance";
     private const int NonceHexLength = 32;
 
+    // Win32 mutexes are re-entrant on the thread that already holds them; track active in-process owners
+    // so a same-thread Acquire reports contention instead of silently double-acquiring the mutex.
+    private static readonly Lock ActiveMutexLock = new();
+    private static readonly Dictionary<string, int> ActiveMutexOwnerThreads = new(StringComparer.OrdinalIgnoreCase);
+
     private readonly Mutex _mutex;
+    private readonly string _mutexName;
     private readonly string _pipeName;
     private readonly string _nonceFile;
     private NamedPipeServerStream? _pendingServer;
 
-    private WindowsSingleInstance(Mutex mutex, string pipeName, string nonceFile, IRecorderDiagnostics diagnostics)
+    private WindowsSingleInstance(
+        Mutex mutex,
+        string mutexName,
+        string pipeName,
+        string nonceFile,
+        IRecorderDiagnostics diagnostics)
         : base(diagnostics)
     {
         _mutex = mutex;
+        _mutexName = mutexName;
         _pipeName = pipeName;
         _nonceFile = nonceFile;
     }
@@ -56,8 +68,8 @@ public sealed class WindowsSingleInstance : SingleInstanceCoordinator
         try
         {
             result = AcquireWithTakeOver(
-                tryAcquire: timeout => TryTakeMutex(mutex, timeout, diagnostics)
-                    ? CreateOwnedInstance(mutex, scopedName, nonceFile, diagnostics)
+                tryAcquire: timeout => TryTakeMutex(mutex, mutexName, timeout, diagnostics)
+                    ? CreateOwnedInstance(mutex, mutexName, scopedName, nonceFile, diagnostics)
                     : null,
                 trySignal: () => TrySignal(scopedName, nonceFile),
                 waitBudget: takeOverWait ?? TakeOverWait,
@@ -146,6 +158,13 @@ public sealed class WindowsSingleInstance : SingleInstanceCoordinator
         {
             // Ignore if already released.
         }
+        finally
+        {
+            lock (ActiveMutexLock)
+            {
+                ActiveMutexOwnerThreads.Remove(_mutexName);
+            }
+        }
 
         _mutex.Dispose();
     }
@@ -163,6 +182,7 @@ public sealed class WindowsSingleInstance : SingleInstanceCoordinator
 
     private static WindowsSingleInstance CreateOwnedInstance(
         Mutex mutex,
+        string mutexName,
         string scopedName,
         string nonceFile,
         IRecorderDiagnostics diagnostics)
@@ -176,7 +196,12 @@ public sealed class WindowsSingleInstance : SingleInstanceCoordinator
 
             string nonce = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
             File.WriteAllText(nonceFile, nonce);
-            return new WindowsSingleInstance(mutex, WithNonce(scopedName, nonce), nonceFile, diagnostics);
+            lock (ActiveMutexLock)
+            {
+                ActiveMutexOwnerThreads[mutexName] = Environment.CurrentManagedThreadId;
+            }
+
+            return new WindowsSingleInstance(mutex, mutexName, WithNonce(scopedName, nonce), nonceFile, diagnostics);
         }
         catch
         {
@@ -194,8 +219,17 @@ public sealed class WindowsSingleInstance : SingleInstanceCoordinator
         }
     }
 
-    private static bool TryTakeMutex(Mutex mutex, TimeSpan timeout, IRecorderDiagnostics diagnostics)
+    private static bool TryTakeMutex(Mutex mutex, string mutexName, TimeSpan timeout, IRecorderDiagnostics diagnostics)
     {
+        int currentThreadId = Environment.CurrentManagedThreadId;
+        lock (ActiveMutexLock)
+        {
+            if (ActiveMutexOwnerThreads.TryGetValue(mutexName, out int ownerThreadId) && ownerThreadId == currentThreadId)
+            {
+                return false;
+            }
+        }
+
         try
         {
             return mutex.WaitOne(timeout, exitContext: false);

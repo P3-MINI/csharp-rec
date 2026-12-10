@@ -5,16 +5,19 @@
         x:DataType="local:MainWindowViewModel"
         Title="{Binding WindowTitle}"
         Width="460"
-        MinWidth="420"
-        MinHeight="245"
+        MinWidth="460"
+        MaxWidth="460"
+        MinHeight="250"
         MaxHeight="540"
         SizeToContent="Height"
         CanResize="False"
+        CanMaximize="False"
         WindowStartupLocation="CenterScreen">
 
-    <Grid RowDefinitions="Auto,Auto,*,Auto,Auto" Margin="20">
+    <!-- MinHeight keeps all non-error states (Ready, Recording, Paused, etc.) at one fixed window height while still allowing the Error banner to expand. -->
+    <Grid RowDefinitions="Auto,Auto,*,Auto,Auto" Margin="20" MinHeight="210">
         <!-- Status header -->
-        <Grid Grid.Row="0" ColumnDefinitions="Auto,*" Margin="0,0,0,8">
+        <Grid Grid.Row="0" ColumnDefinitions="Auto,*" MinHeight="26" Margin="0,0,0,8">
             <Ellipse Grid.Column="0"
                      Width="14"
                      Height="14"
@@ -94,8 +97,8 @@
             </Border>
         </StackPanel>
 
-        <!-- Hint & Transparency Notice -->
-        <Grid Grid.Row="3" ColumnDefinitions="*,Auto" Margin="0,0,0,10">
+        <!-- Reserve two-line height so wrapping hints or toggling the capture notice never resizes the window -->
+        <Grid Grid.Row="3" ColumnDefinitions="*,Auto" MinHeight="36" Margin="0,0,0,10">
             <TextBlock Grid.Column="0"
                        Text="{Binding HintText}"
                        Opacity="0.78"
@@ -112,7 +115,7 @@
         </Grid>
 
         <!-- Actions -->
-        <Grid Grid.Row="4" ColumnDefinitions="Auto,*,Auto">
+        <Grid Grid.Row="4" ColumnDefinitions="Auto,*,Auto" MinHeight="32">
             <TextBlock Grid.Column="0"
                        Text="{Binding VersionText}"
                        Opacity="0.72"

@@ -297,7 +297,7 @@ public sealed class InfrastructureTests : IDisposable
     }
 
     [Fact]
-    public async Task SingleInstance_WindowsMutexAndNamedPipe_WorksOnWindows()
+    public void SingleInstance_WindowsMutexAndNamedPipe_WorksOnWindows()
     {
         if (!OperatingSystem.IsWindows())
         {
@@ -309,14 +309,38 @@ public sealed class InfrastructureTests : IDisposable
         using SingleInstanceCoordinator? primary = WindowsSingleInstance.Acquire(uniqueName, stateDirectory: stateDir).Instance;
         Assert.NotNull(primary);
 
-        var activated = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        primary!.ActivationRequested += () => activated.TrySetResult();
+        using var activated = new ManualResetEventSlim(false);
+        primary!.ActivationRequested += () => activated.Set();
         primary.StartListening();
 
-        SingleInstanceResult second = WindowsSingleInstance.Acquire(uniqueName, stateDirectory: stateDir);
-        Assert.Equal(SingleInstanceOutcome.ActivatedExisting, second.Outcome);
+        // Acquire from a distinct OS thread to exercise real Win32 mutex contention (Win32 mutexes are re-entrant per thread).
+        SingleInstanceResult? second = null;
+        Exception? threadError = null;
+        var contender = new Thread(() =>
+        {
+            try
+            {
+                if (OperatingSystem.IsWindows())
+                {
+                    second = WindowsSingleInstance.Acquire(uniqueName, stateDirectory: stateDir);
+                }
+            }
+            catch (Exception ex)
+            {
+                threadError = ex;
+            }
+        });
+        contender.Start();
+        Assert.True(contender.Join(TimeSpan.FromSeconds(10)));
+        Assert.Null(threadError);
+        Assert.NotNull(second);
+        Assert.Equal(SingleInstanceOutcome.ActivatedExisting, second!.Outcome);
 
-        await activated.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        // Also verify same-thread re-acquisition reports contention instead of recursing on the Win32 mutex.
+        SingleInstanceResult sameThread = WindowsSingleInstance.Acquire(uniqueName, stateDirectory: stateDir);
+        Assert.Equal(SingleInstanceOutcome.ActivatedExisting, sameThread.Outcome);
+
+        Assert.True(activated.Wait(TimeSpan.FromSeconds(3)));
     }
 
     [Fact]

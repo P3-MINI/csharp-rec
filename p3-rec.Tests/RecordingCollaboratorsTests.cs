@@ -80,15 +80,17 @@ public sealed class RecordingCollaboratorsTests
     }
 
     [Theory]
-    [InlineData("Windows", null, null, true)]
-    [InlineData("Linux", "x11", null, true)]
-    [InlineData("Linux", "wayland", null, false)]
-    [InlineData("Linux", "x11", "wayland-0", false)]
-    [InlineData("OSX", null, null, false)]
-    public void App_ShouldEnableBorderOverlay_GatesWaylandAndMacOs(
+    [InlineData("Windows", null, null, null, true)]
+    [InlineData("Linux", "x11", null, ":0", true)]
+    [InlineData("Linux", "wayland", "wayland-0", ":0", true)]
+    [InlineData("Linux", "wayland", "wayland-0", null, false)]
+    [InlineData("Linux", "x11", null, "", false)]
+    [InlineData("OSX", null, null, ":0", false)]
+    public void App_ShouldEnableBorderOverlay_RequiresWindowsOrLinuxX11Display(
         string os,
         string? sessionType,
         string? waylandDisplay,
+        string? x11Display,
         bool expected)
     {
         var env = new FakeHostEnvironment
@@ -102,6 +104,7 @@ public sealed class RecordingCollaboratorsTests
         };
         env.EnvironmentVariables["XDG_SESSION_TYPE"] = sessionType;
         env.EnvironmentVariables["WAYLAND_DISPLAY"] = waylandDisplay;
+        env.EnvironmentVariables["DISPLAY"] = x11Display;
 
         Assert.Equal(expected, App.ShouldEnableBorderOverlay(env));
     }
