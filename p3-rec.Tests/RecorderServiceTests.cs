@@ -377,14 +377,7 @@ public sealed class RecorderServiceTests
         await stallingStream.WriteStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
 
         // UI would still say "Recording"; advance virtual time until the watchdog notices and recovery completes.
-        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
-        while (!recovered.Task.IsCompleted && DateTime.UtcNow < deadline)
-        {
-            time.Advance(TimeSpan.FromSeconds(1));
-            await Task.Delay(10);
-        }
-
-        await recovered.Task.WaitAsync(TimeSpan.FromSeconds(1));
+        await time.AdvanceUntilAsync(recovered.Task, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(5));
         Assert.True(processes[0].Killed);
         Assert.False(processes[0].QuitSent);
         Assert.Equal(2, storage.OpenedPaths.Count);
@@ -469,8 +462,8 @@ public sealed class RecorderServiceTests
         await recorder.StopAsync();
     }
 
-    private static async Task<(RecorderService Recorder, List<FakeFFmpegProcess> Processes, TaskCompletionSource<RecorderStateSnapshot> Settled)>
-        StartWithCrashAsync(RecorderOptions options, HttpMessageHandler handler, IRecordingStorage storage, int settleOnRestartCount)
+    private static async Task<(RecorderService Recorder, HttpSmsApiClient Api, List<FakeFFmpegProcess> Processes, TaskCompletionSource<RecorderStateSnapshot> Settled)>
+        StartWithCrashAsync(RecorderOptions options, HttpMessageHandler handler, IRecordingStorage storage, int settleOnRestartCount, TimeProvider? timeProvider = null)
     {
         var api = HttpSmsApiClient.Create(options, handler);
         var processes = new List<FakeFFmpegProcess>();
@@ -491,7 +484,7 @@ public sealed class RecorderServiceTests
             runner,
             new FakeHostEnvironment { Platform = OSPlatform.Linux },
             options,
-            ownsApiClient: true);
+            timeProvider);
         var settled = new TaskCompletionSource<RecorderStateSnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
         recorder.StateChanged += snap =>
         {
@@ -504,7 +497,7 @@ public sealed class RecorderServiceTests
 
         await recorder.StartAsync();
         processes[0].CompleteWithExit(1, "crash");
-        return (recorder, processes, settled);
+        return (recorder, api, processes, settled);
     }
 
     [Fact]
@@ -523,8 +516,9 @@ public sealed class RecorderServiceTests
         });
         var storage = new FakeRecordingStorage(_ => new NonClosingMemoryStream());
 
-        (RecorderService recorder, _, TaskCompletionSource<RecorderStateSnapshot> settled) = await StartWithCrashAsync(
+        (RecorderService recorder, HttpSmsApiClient api, _, TaskCompletionSource<RecorderStateSnapshot> settled) = await StartWithCrashAsync(
             FastTestOptions with { MaxRestartAttempts = 3 }, handler, storage, settleOnRestartCount: 2);
+        using (api)
         await using (recorder)
         {
             RecorderStateSnapshot final = await settled.Task.WaitAsync(TimeSpan.FromSeconds(3));
@@ -542,8 +536,9 @@ public sealed class RecorderServiceTests
             ? throw new RecordingStorageException("Recording storage is not accessible.")
             : new NonClosingMemoryStream());
 
-        (RecorderService recorder, _, TaskCompletionSource<RecorderStateSnapshot> settled) = await StartWithCrashAsync(
+        (RecorderService recorder, HttpSmsApiClient api, _, TaskCompletionSource<RecorderStateSnapshot> settled) = await StartWithCrashAsync(
             FastTestOptions with { MaxRestartAttempts = 3 }, SegmentHandler("open"), storage, settleOnRestartCount: 2);
+        using (api)
         await using (recorder)
         {
             RecorderStateSnapshot final = await settled.Task.WaitAsync(TimeSpan.FromSeconds(3));
@@ -565,8 +560,9 @@ public sealed class RecorderServiceTests
             ? new NonClosingMemoryStream()
             : throw new RecordingStorageException("Recording storage is not accessible."));
 
-        (RecorderService recorder, _, TaskCompletionSource<RecorderStateSnapshot> settled) = await StartWithCrashAsync(
+        (RecorderService recorder, HttpSmsApiClient api, _, TaskCompletionSource<RecorderStateSnapshot> settled) = await StartWithCrashAsync(
             FastTestOptions with { MaxRestartAttempts = 2 }, handler, storage, settleOnRestartCount: -1);
+        using (api)
         await using (recorder)
         {
             RecorderStateSnapshot final = await settled.Task.WaitAsync(TimeSpan.FromSeconds(3));
@@ -584,16 +580,18 @@ public sealed class RecorderServiceTests
         var options = FastTestOptions with
         {
             MaxRestartAttempts = 1,
-            RestartStabilityWindow = TimeSpan.FromMilliseconds(100)
+            RestartStabilityWindow = TimeSpan.FromSeconds(60)
         };
+        var time = new ManualTimeProvider();
         var storage = new FakeRecordingStorage(_ => new NonClosingMemoryStream());
-        (RecorderService recorder, List<FakeFFmpegProcess> processes, TaskCompletionSource<RecorderStateSnapshot> firstRecovery) =
-            await StartWithCrashAsync(options, SegmentHandler("budget"), storage, settleOnRestartCount: 1);
+        (RecorderService recorder, HttpSmsApiClient api, List<FakeFFmpegProcess> processes, TaskCompletionSource<RecorderStateSnapshot> firstRecovery) =
+            await StartWithCrashAsync(options, SegmentHandler("budget"), storage, settleOnRestartCount: 1, timeProvider: time);
+        using (api)
         await using (recorder)
         {
             Assert.Equal(RecorderState.Recording, (await firstRecovery.Task.WaitAsync(TimeSpan.FromSeconds(3))).State);
 
-            await Task.Delay(250); // session #2 outlives the stability window
+            time.Advance(TimeSpan.FromSeconds(65)); // session #2 outlives the stability window deterministically
             var afterDisplay = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var final = new TaskCompletionSource<RecorderStateSnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
             recorder.StateChanged += snap =>
@@ -648,11 +646,11 @@ public sealed class RecorderServiceTests
         await using var recorder = new RecorderService(api, storage, runner, env, options);
         await recorder.StartAsync();
         recorder.NotifyDisplayConfigurationChanged();
-        await Task.Delay(100);
 
         Assert.Equal(RecorderState.Recording, recorder.State);
         Assert.Equal(1, runner.StartCount);
         await recorder.StopAsync();
+        Assert.Equal(1, runner.StartCount);
     }
 
     [Fact]
@@ -811,12 +809,12 @@ public sealed class RecorderServiceTests
             await Task.Delay(TimeSpan.FromSeconds(30), ct);
             return new HttpResponseMessage(HttpStatusCode.OK);
         });
-        var api = HttpSmsApiClient.Create(FastTestOptions, handler);
+        using var api = HttpSmsApiClient.Create(FastTestOptions, handler);
         var storage = FakeRecordingStorage.InMemory(out _);
         var runner = new FakeFFmpegRunner(_ => new FakeFFmpegProcess());
         var env = new FakeHostEnvironment { Platform = OSPlatform.Linux };
 
-        var recorder = new RecorderService(api, storage, runner, env, FastTestOptions, ownsApiClient: true);
+        var recorder = new RecorderService(api, storage, runner, env, FastTestOptions);
 
         Task startTask = recorder.StartAsync();
         await requestStarted.Task.WaitAsync(TimeSpan.FromSeconds(3));
@@ -862,13 +860,18 @@ public sealed class RecorderServiceTests
         var env = new FakeHostEnvironment { Platform = OSPlatform.Linux };
 
         await using var recorder = new RecorderService(api, storage, runner, env, FastTestOptions);
+        var healthyReceived = new List<RecorderState>();
         recorder.StateChanged += _ => throw new InvalidOperationException("bad subscriber");
+        recorder.StateChanged += snap => healthyReceived.Add(snap.State);
 
         await recorder.StartAsync();
         Assert.Equal(RecorderState.Recording, recorder.State);
 
         await recorder.StopAsync();
         Assert.Equal(RecorderState.Stopped, recorder.State);
+        Assert.Contains(RecorderState.Initializing, healthyReceived);
+        Assert.Contains(RecorderState.Recording, healthyReceived);
+        Assert.Contains(RecorderState.Stopped, healthyReceived);
     }
 
     [Fact]
@@ -1040,7 +1043,9 @@ public sealed class RecorderServiceTests
             };
         });
 
-        var options = FastTestOptions with { MaxRestartAttempts = 3, RestartDelay = TimeSpan.Zero };
+        // MaxRestartAttempts = 0 guarantees the first interruption transitions into terminal Error while the
+        // competing interruption races against it.
+        var options = FastTestOptions with { MaxRestartAttempts = 0, RestartDelay = TimeSpan.Zero };
         using var api = HttpSmsApiClient.Create(options, handler);
 
         int openCount = 0;
@@ -1061,27 +1066,27 @@ public sealed class RecorderServiceTests
         await using var recorder = new RecorderService(api, storage, runner, env, options);
 
         var history = new ConcurrentQueue<RecorderState>();
-        var reachedErrorOrRestart = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reachedError = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         recorder.StateChanged += snap =>
         {
             history.Enqueue(snap.State);
-            if (snap.State is RecorderState.Error or RecorderState.Restarting)
+            if (snap.State == RecorderState.Error)
             {
-                reachedErrorOrRestart.TrySetResult();
+                reachedError.TrySetResult();
             }
         };
 
         await recorder.StartAsync();
 
-        // Trigger both write failure and process exit simultaneously, then release gate.
+        // Trigger both write failure and process exit simultaneously, then release any pending API call.
         processes[0].EmitStdout([1, 2, 3]);
         processes[0].CompleteWithExit(1, "broken pipe");
 
-        await reachedErrorOrRestart.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        await reachedError.Task.WaitAsync(TimeSpan.FromSeconds(3));
         secondApiGate.TrySetResult();
         await recorder.StopAsync();
 
-        // Invariant: once RecorderState.Error is entered, Recording or Restarting MUST NEVER follow.
+        // Invariant: RecorderState.Error MUST be reached, and Recording or Restarting MUST NEVER follow it.
         bool sawError = false;
         foreach (RecorderState state in history)
         {
@@ -1096,6 +1101,8 @@ public sealed class RecorderServiceTests
                 sawError = true;
             }
         }
+
+        Assert.True(sawError, "Expected RecorderState.Error to be entered so the post-error invariant is exercised.");
     }
 
     [Fact]
@@ -1122,6 +1129,509 @@ public sealed class RecorderServiceTests
         Assert.Equal(RecorderState.Stopped, recorder.State);
         Assert.Null(recorder.ErrorMessage);
         Assert.Equal(0, runner.StartCount);
+    }
+
+    [Fact]
+    public async Task StartAsync_UnexpectedFFmpegRunnerException_ShowsSanitizedMessageWithoutRawInternals()
+    {
+        var handler = FakeHttpMessageHandler.Json(HttpStatusCode.OK, ValidSmsJson);
+        using var api = HttpSmsApiClient.Create(FastTestOptions, handler);
+        var storage = FakeRecordingStorage.InMemory(out _);
+        var runner = new FakeFFmpegRunner(_ => throw new UnauthorizedAccessException("Internal path /secret/details denied"));
+        var env = new FakeHostEnvironment { Platform = OSPlatform.Linux };
+
+        await using var recorder = new RecorderService(api, storage, runner, env, FastTestOptions);
+        await recorder.StartAsync();
+
+        Assert.Equal(RecorderState.Error, recorder.State);
+        Assert.NotNull(recorder.ErrorMessage);
+        Assert.DoesNotContain("/secret/details", recorder.ErrorMessage, StringComparison.Ordinal);
+        Assert.Contains("TA", recorder.ErrorMessage, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task RecordingSession_ConcurrentStopAsync_AwaitsSharedTeardown()
+    {
+        var stalling = new StallingOutputStream();
+        var process = new FakeFFmpegProcess(ignoreQuit: true);
+        var options = FastTestOptions with
+        {
+            GracefulStopTimeout = TimeSpan.FromMilliseconds(50),
+            KillTimeout = TimeSpan.FromMilliseconds(50),
+            CopyDrainTimeout = TimeSpan.FromMilliseconds(80),
+            ExitDrainTimeout = TimeSpan.FromSeconds(10),
+            FlushDisposeTimeout = TimeSpan.FromMilliseconds(80)
+        };
+
+        var session = new RecordingSession(
+            id: 1,
+            process,
+            stalling,
+            options,
+            TimeProvider.System,
+            NullRecorderDiagnostics.Instance,
+            static (_, _, _) => { });
+        Assert.True(session.TryBegin());
+        process.EmitStdout([1, 2, 3]);
+        await stalling.WriteStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+        // Second StopAsync caller must await the same in-flight teardown (not return false early).
+        // Also verifies that after KillTree fallback, CopyDrainTimeout (80ms) is used rather than ExitDrainTimeout (10s).
+        Task<bool> first = session.StopAsync();
+        Task<bool> second = session.StopAsync();
+
+        bool[] results = await Task.WhenAll(first, second).WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.Equal([true, true], results);
+        Assert.True(process.Killed);
+    }
+
+    [Fact]
+    public async Task RecordingSession_UnexpectedStdoutEofBeforeProcessExit_ReportsInterruption()
+    {
+        var output = new NonClosingMemoryStream();
+        var process = new FakeFFmpegProcess(ignoreQuit: true);
+        var interrupted = new TaskCompletionSource<SessionInterruption>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var session = new RecordingSession(
+            id: 1,
+            process,
+            output,
+            FastTestOptions,
+            TimeProvider.System,
+            NullRecorderDiagnostics.Instance,
+            (_, kind, _) => interrupted.TrySetResult(kind));
+        Assert.True(session.TryBegin());
+
+        // Close stdout cleanly WITHOUT firing Process.Exited (simulates stdout closing before kernel exit or wedged process).
+        process.CompleteStdoutWithoutExit();
+
+        SessionInterruption kind = await interrupted.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.Equal(SessionInterruption.Stalled, kind);
+
+        await session.StopAsync(forceKill: true);
+    }
+
+    [Fact]
+    public async Task RecorderService_StartsInReadyState_AndStopsCleanlyWithoutCallingApi()
+    {
+        var handler = SegmentHandler("never");
+        using var api = HttpSmsApiClient.Create(FastTestOptions, handler);
+        var storage = FakeRecordingStorage.InMemory(out _);
+        var runner = new FakeFFmpegRunner(_ => new FakeFFmpegProcess());
+        var env = new FakeHostEnvironment { Platform = OSPlatform.Linux };
+
+        await using var recorder = new RecorderService(api, storage, runner, env, FastTestOptions);
+
+        Assert.Equal(RecorderState.Ready, recorder.State);
+        Assert.Equal(TimeSpan.Zero, recorder.Elapsed);
+        Assert.Equal(0, handler.CallCount);
+        Assert.Equal(0, runner.StartCount);
+
+        await recorder.StopAsync();
+        Assert.Equal(RecorderState.Stopped, recorder.State);
+        Assert.Equal(0, handler.CallCount);
+    }
+
+    [Fact]
+    public async Task PauseAndResume_StopsFFmpegFreezesElapsedAndRequestsNewSmsSegmentOnResume()
+    {
+        var handler = SegmentHandler("seg");
+        using var api = HttpSmsApiClient.Create(FastTestOptions, handler);
+        var streams = new List<NonClosingMemoryStream>();
+        var storage = new FakeRecordingStorage(_ =>
+        {
+            var ms = new NonClosingMemoryStream();
+            streams.Add(ms);
+            return ms;
+        });
+        var processes = new List<FakeFFmpegProcess>();
+        var runner = new FakeFFmpegRunner(_ =>
+        {
+            var p = new FakeFFmpegProcess();
+            processes.Add(p);
+            return p;
+        });
+        var env = new FakeHostEnvironment { Platform = OSPlatform.Linux };
+        var time = new ManualTimeProvider();
+
+        await using var recorder = new RecorderService(api, storage, runner, env, FastTestOptions, time);
+        var states = new ConcurrentQueue<RecorderState>();
+        recorder.StateChanged += snap => states.Enqueue(snap.State);
+
+        Assert.Equal(RecorderState.Ready, recorder.State);
+        await recorder.StartAsync();
+        Assert.Equal(RecorderState.Recording, recorder.State);
+
+        processes[0].EmitStdout([0x47, 0x01]);
+        await streams[0].WaitForLengthAsync(2, TimeSpan.FromSeconds(2));
+        time.Advance(TimeSpan.FromSeconds(30));
+        Assert.Equal(TimeSpan.FromSeconds(30), recorder.Elapsed);
+
+        // Pause: gracefully stops ffmpeg, closes segment 1, freezes Elapsed.
+        await recorder.PauseAsync();
+        Assert.Equal(RecorderState.Paused, recorder.State);
+        Assert.True(processes[0].QuitSent);
+        Assert.True(processes[0].Disposed);
+        Assert.True(streams[0].WasDisposed);
+        Assert.Equal(TimeSpan.FromSeconds(30), recorder.Elapsed);
+
+        // Time passing while paused must NOT advance Elapsed.
+        time.Advance(TimeSpan.FromMinutes(5));
+        Assert.Equal(TimeSpan.FromSeconds(30), recorder.Elapsed);
+
+        // Resume: calls SMS API for a brand-new segment and continues cumulative Elapsed.
+        await recorder.ResumeAsync();
+        Assert.Equal(RecorderState.Recording, recorder.State);
+        Assert.Equal(2, handler.CallCount);
+        Assert.Equal(["/home2/samba/p3/seg-1.ts", "/home2/samba/p3/seg-2.ts"], storage.OpenedPaths);
+
+        processes[1].EmitStdout([0x47, 0x02]);
+        await streams[1].WaitForLengthAsync(2, TimeSpan.FromSeconds(2));
+        time.Advance(TimeSpan.FromSeconds(15));
+        Assert.Equal(TimeSpan.FromSeconds(45), recorder.Elapsed);
+
+        await recorder.StopAsync();
+        Assert.Equal(RecorderState.Stopped, recorder.State);
+        Assert.Equal(TimeSpan.FromSeconds(45), recorder.Elapsed);
+        Assert.Equal(
+            [
+                RecorderState.Initializing,
+                RecorderState.Recording,
+                RecorderState.Pausing,
+                RecorderState.Paused,
+                RecorderState.Initializing,
+                RecorderState.Recording,
+                RecorderState.Stopping,
+                RecorderState.Stopped
+            ],
+            states.ToArray());
+    }
+
+    [Fact]
+    public async Task PauseDuringRestartBackoff_CancelsRecoveryAndTransitionsCleanlyToPaused()
+    {
+        var options = FastTestOptions with
+        {
+            MaxRestartAttempts = 3,
+            RestartDelay = TimeSpan.FromSeconds(10),
+            MaxRestartDelay = TimeSpan.FromSeconds(30)
+        };
+        using var api = HttpSmsApiClient.Create(options, SegmentHandler("pbr"));
+        var storage = new FakeRecordingStorage(_ => new NonClosingMemoryStream());
+        var processes = new List<FakeFFmpegProcess>();
+        var runner = new FakeFFmpegRunner(_ =>
+        {
+            var p = new FakeFFmpegProcess();
+            processes.Add(p);
+            return p;
+        });
+        var time = new ManualTimeProvider();
+        await using var recorder = new RecorderService(
+            api, storage, runner, new FakeHostEnvironment { Platform = OSPlatform.Linux }, options, time);
+
+        var restarting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        recorder.StateChanged += snap =>
+        {
+            if (snap.State == RecorderState.Restarting)
+            {
+                restarting.TrySetResult();
+            }
+        };
+
+        await recorder.StartAsync();
+        processes[0].CompleteWithExit(1, "crash");
+        await restarting.Task.WaitAsync(TimeSpan.FromSeconds(3));
+
+        await recorder.PauseAsync().WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.Equal(RecorderState.Paused, recorder.State);
+        Assert.Null(recorder.ErrorMessage);
+
+        await recorder.ResumeAsync().WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.Equal(RecorderState.Recording, recorder.State);
+        Assert.Equal(2, storage.OpenedPaths.Count);
+    }
+
+    [Fact]
+    public async Task ResumeAsync_SmsApiError_TransitionsToErrorAndPreservesFrozenElapsed()
+    {
+        int calls = 0;
+        var handler = new FakeHttpMessageHandler((_, _) =>
+        {
+            int n = Interlocked.Increment(ref calls);
+            return Task.FromResult(n == 1
+                ? new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(BuildSmsJson("res-1.ts"), Encoding.UTF8, "application/json")
+                }
+                : new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
+        });
+        using var api = HttpSmsApiClient.Create(FastTestOptions, handler);
+        var storage = new FakeRecordingStorage(_ => new NonClosingMemoryStream());
+        var runner = new FakeFFmpegRunner(_ => new FakeFFmpegProcess());
+        var time = new ManualTimeProvider();
+
+        await using var recorder = new RecorderService(
+            api, storage, runner, new FakeHostEnvironment { Platform = OSPlatform.Linux }, FastTestOptions, time);
+
+        await recorder.StartAsync();
+        time.Advance(TimeSpan.FromSeconds(25));
+        await recorder.PauseAsync();
+        Assert.Equal(TimeSpan.FromSeconds(25), recorder.Elapsed);
+
+        time.Advance(TimeSpan.FromMinutes(2));
+        await recorder.ResumeAsync();
+
+        Assert.Equal(RecorderState.Error, recorder.State);
+        Assert.NotNull(recorder.ErrorMessage);
+        Assert.Equal(TimeSpan.FromSeconds(25), recorder.Elapsed);
+
+        time.Advance(TimeSpan.FromMinutes(3));
+        Assert.Equal(TimeSpan.FromSeconds(25), recorder.Elapsed);
+    }
+
+    [Fact]
+    public async Task PauseAsync_ResetsConsecutiveFailureBudget_AllowsSubsequentRecoveryAfterResume()
+    {
+        var options = FastTestOptions with
+        {
+            MaxRestartAttempts = 1,
+            RestartStabilityWindow = TimeSpan.FromHours(1) // never auto-resets via uptime
+        };
+        using var api = HttpSmsApiClient.Create(options, SegmentHandler("reset"));
+        var storage = new FakeRecordingStorage(_ => new NonClosingMemoryStream());
+        var processes = new List<FakeFFmpegProcess>();
+        var runner = new FakeFFmpegRunner(_ =>
+        {
+            var p = new FakeFFmpegProcess();
+            processes.Add(p);
+            return p;
+        });
+
+        await using var recorder = new RecorderService(
+            api, storage, runner, new FakeHostEnvironment { Platform = OSPlatform.Linux }, options);
+
+        var firstRecovery = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondRecovery = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        recorder.StateChanged += snap =>
+        {
+            if (snap.State == RecorderState.Recording && snap.TotalRestartCount == 1)
+            {
+                firstRecovery.TrySetResult();
+            }
+
+            if (snap.State == RecorderState.Recording && snap.TotalRestartCount == 2)
+            {
+                secondRecovery.TrySetResult();
+            }
+        };
+
+        await recorder.StartAsync();
+        processes[0].CompleteWithExit(1, "crash #1 uses sole attempt");
+        await firstRecovery.Task.WaitAsync(TimeSpan.FromSeconds(3));
+
+        // Clean pause resets consecutive failures while preserving TotalRestartCount.
+        await recorder.PauseAsync();
+        await recorder.ResumeAsync();
+        Assert.Equal(RecorderState.Recording, recorder.State);
+
+        // Crash #2 after resume must recover instead of exhausting immediately.
+        processes[^1].CompleteWithExit(1, "crash #2 after pause/resume");
+        await secondRecovery.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.Equal(RecorderState.Recording, recorder.State);
+        Assert.Equal(2, recorder.RestartCount);
+    }
+
+    [Fact]
+    public async Task PauseAndResume_InvalidStatesAndRapidChainingInsideStateChanged_WorkReliably()
+    {
+        using var api = HttpSmsApiClient.Create(FastTestOptions, SegmentHandler("chain"));
+        var storage = new FakeRecordingStorage(_ => new NonClosingMemoryStream());
+        var runner = new FakeFFmpegRunner(_ => new FakeFFmpegProcess());
+
+        await using var recorder = new RecorderService(
+            api, storage, runner, new FakeHostEnvironment { Platform = OSPlatform.Linux }, FastTestOptions);
+
+        // Invalid states are safe no-ops.
+        await recorder.PauseAsync();
+        await recorder.ResumeAsync();
+        Assert.Equal(RecorderState.Ready, recorder.State);
+
+        await recorder.StartAsync();
+        await recorder.ResumeAsync(); // already Recording -> no-op
+        Assert.Equal(RecorderState.Recording, recorder.State);
+
+        // Chain Resume immediately from StateChanged(Paused), then Pause from StateChanged(Recording).
+        var secondPauseReached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int pausedCount = 0;
+        int resumed = 0;
+        recorder.StateChanged += snap =>
+        {
+            if (snap.State == RecorderState.Paused)
+            {
+                if (Interlocked.Increment(ref pausedCount) == 1)
+                {
+                    _ = recorder.ResumeAsync();
+                }
+                else
+                {
+                    secondPauseReached.TrySetResult();
+                }
+            }
+            else if (snap.State == RecorderState.Recording && Volatile.Read(ref pausedCount) == 1 &&
+                     Interlocked.Exchange(ref resumed, 1) == 0)
+            {
+                _ = recorder.PauseAsync();
+            }
+        };
+
+        await recorder.PauseAsync();
+        await secondPauseReached.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.Equal(RecorderState.Paused, recorder.State);
+        Assert.Equal(2, storage.OpenedPaths.Count);
+    }
+
+    [Fact]
+    public async Task StopAsync_RacingDuringPause_CompletesCleanlyInStopped()
+    {
+        using var api = HttpSmsApiClient.Create(FastTestOptions, SegmentHandler("race"));
+        var storage = new FakeRecordingStorage(_ => new NonClosingMemoryStream());
+        var runner = new FakeFFmpegRunner(_ => new FakeFFmpegProcess(ignoreQuit: true));
+
+        await using var recorder = new RecorderService(
+            api, storage, runner, new FakeHostEnvironment { Platform = OSPlatform.Linux }, FastTestOptions);
+
+        await recorder.StartAsync();
+        Task pauseTask = recorder.PauseAsync();
+        Task stopTask = recorder.StopAsync();
+
+        await Task.WhenAll(pauseTask, stopTask).WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.Equal(RecorderState.Stopped, recorder.State);
+    }
+
+    [Fact]
+    public async Task ResumeAsync_CallerCancelledMidApiCall_RollsBackToPausedAndRemainsResumable()
+    {
+        int calls = 0;
+        var secondRequestStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handler = new FakeHttpMessageHandler(async (_, ct) =>
+        {
+            int n = Interlocked.Increment(ref calls);
+            if (n == 2)
+            {
+                secondRequestStarted.TrySetResult();
+                await Task.Delay(TimeSpan.FromSeconds(30), ct);
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(BuildSmsJson($"rb-{n}.ts"), Encoding.UTF8, "application/json")
+            };
+        });
+        using var api = HttpSmsApiClient.Create(FastTestOptions, handler);
+        var storage = new FakeRecordingStorage(_ => new NonClosingMemoryStream());
+        var runner = new FakeFFmpegRunner(_ => new FakeFFmpegProcess());
+
+        await using var recorder = new RecorderService(
+            api, storage, runner, new FakeHostEnvironment { Platform = OSPlatform.Linux }, FastTestOptions);
+
+        await recorder.StartAsync();
+        await recorder.PauseAsync();
+        Assert.Equal(RecorderState.Paused, recorder.State);
+
+        using var resumeCts = new CancellationTokenSource();
+        Task canceledResume = recorder.ResumeAsync(resumeCts.Token);
+        await secondRequestStarted.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        resumeCts.Cancel();
+        await canceledResume.WaitAsync(TimeSpan.FromSeconds(3));
+
+        // Rolled back cleanly to Paused instead of wedging in Initializing.
+        Assert.Equal(RecorderState.Paused, recorder.State);
+
+        await recorder.ResumeAsync().WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.Equal(RecorderState.Recording, recorder.State);
+        Assert.Equal(2, storage.OpenedPaths.Count);
+    }
+
+    [Fact]
+    public async Task StopAsync_RacingDuringResume_CompletesCleanlyInStopped()
+    {
+        int calls = 0;
+        var resumeStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handler = new FakeHttpMessageHandler(async (_, ct) =>
+        {
+            int n = Interlocked.Increment(ref calls);
+            if (n == 2)
+            {
+                resumeStarted.TrySetResult();
+                await Task.Delay(TimeSpan.FromSeconds(30), ct);
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(BuildSmsJson($"sr-{n}.ts"), Encoding.UTF8, "application/json")
+            };
+        });
+        using var api = HttpSmsApiClient.Create(FastTestOptions, handler);
+        var storage = new FakeRecordingStorage(_ => new NonClosingMemoryStream());
+        var runner = new FakeFFmpegRunner(_ => new FakeFFmpegProcess());
+
+        await using var recorder = new RecorderService(
+            api, storage, runner, new FakeHostEnvironment { Platform = OSPlatform.Linux }, FastTestOptions);
+
+        await recorder.StartAsync();
+        await recorder.PauseAsync();
+
+        Task resumeTask = recorder.ResumeAsync();
+        await resumeStarted.Task.WaitAsync(TimeSpan.FromSeconds(3));
+
+        Task stopTask = recorder.StopAsync();
+        await Task.WhenAll(resumeTask, stopTask).WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.Equal(RecorderState.Stopped, recorder.State);
+    }
+
+    [Fact]
+    public async Task StartAsync_CallerCancelledMidApiCall_RollsBackToReadyAndRemainsStartable()
+    {
+        var apiEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int apiCalls = 0;
+        var handler = new FakeHttpMessageHandler(async (_, ct) =>
+        {
+            int n = Interlocked.Increment(ref apiCalls);
+            if (n == 1)
+            {
+                apiEntered.TrySetResult();
+                await Task.Delay(Timeout.Infinite, ct);
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(BuildSmsJson($"start-{n}.ts"), Encoding.UTF8, "application/json")
+            };
+        });
+
+        using var api = HttpSmsApiClient.Create(FastTestOptions, handler);
+        var storage = FakeRecordingStorage.InMemory(out _);
+        var runner = new FakeFFmpegRunner(_ => new FakeFFmpegProcess());
+        var env = new FakeHostEnvironment { Platform = OSPlatform.Linux };
+
+        await using var recorder = new RecorderService(api, storage, runner, env, FastTestOptions);
+
+        using var callerCts = new CancellationTokenSource();
+        Task canceledStart = recorder.StartAsync(callerCts.Token);
+        await apiEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        callerCts.Cancel();
+        await canceledStart.WaitAsync(TimeSpan.FromSeconds(2));
+
+        Assert.Equal(RecorderState.Ready, recorder.State);
+        Assert.Equal(0, runner.StartCount);
+
+        // Subsequent StartAsync succeeds cleanly instead of throwing or staying stuck in Initializing.
+        await recorder.StartAsync();
+        Assert.Equal(RecorderState.Recording, recorder.State);
+        Assert.Equal(1, runner.StartCount);
+
+        await recorder.StopAsync();
+        Assert.Equal(RecorderState.Stopped, recorder.State);
     }
 
     private sealed class AsyncGatedStorage(TaskCompletionSource entered, TaskCompletionSource release) : IRecordingStorage
@@ -1152,6 +1662,39 @@ public sealed class RecorderServiceTests
 
         await recorder.StopAsync();
         Assert.Equal(RecorderState.Stopped, recorder.State);
+
+        // macOS offline mock + simulated error scenario.
+        var macEnv = new FakeHostEnvironment { Platform = OSPlatform.OSX, Hostname = "mac-dev" };
+        await using var errorRecorder = MockRecorderFactory.Create(
+            macEnv,
+            new MockScenarioOptions(TimeSpan.Zero, SimulateError: true, SimulateRestart: false));
+        await errorRecorder.StartAsync();
+        Assert.Equal(RecorderState.Error, errorRecorder.State);
+
+        // Simulated restart scenario recovers into Recording after a restart attempt.
+        var restartObserved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var recoveredAfterRestart = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var restartRecorder = MockRecorderFactory.Create(
+            macEnv,
+            new MockScenarioOptions(TimeSpan.Zero, SimulateError: false, SimulateRestart: true));
+        bool sawRestart = false;
+        restartRecorder.StateChanged += snap =>
+        {
+            if (snap.State == RecorderState.Restarting)
+            {
+                sawRestart = true;
+                restartObserved.TrySetResult();
+            }
+            else if (sawRestart && snap.State == RecorderState.Recording)
+            {
+                recoveredAfterRestart.TrySetResult();
+            }
+        };
+        await restartRecorder.StartAsync();
+        await restartObserved.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await recoveredAfterRestart.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await restartRecorder.StopAsync();
+        Assert.Equal(RecorderState.Stopped, restartRecorder.State);
     }
 #endif
 }

@@ -127,11 +127,12 @@ public sealed class RestartPolicyAndWatchdogTests
     [Fact]
     public async Task StallWatchdog_KeepsRunningAfterACheckThrows()
     {
+        var time = new ManualTimeProvider();
         int calls = 0;
         var secondCheck = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var watchdog = new StallWatchdog<FakeTarget>(
-            TimeSpan.FromMilliseconds(200),
-            TimeProvider.System,
+            TimeSpan.FromSeconds(10),
+            time,
             NullRecorderDiagnostics.Instance,
             () =>
             {
@@ -147,15 +148,26 @@ public sealed class RestartPolicyAndWatchdogTests
         using var cts = new CancellationTokenSource();
 
         watchdog.Start(cts.Token);
-        await secondCheck.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        await time.AdvanceUntilAsync(secondCheck.Task, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(3));
         cts.Cancel();
 
         Assert.True(calls >= 2);
     }
 
     [Theory]
+    [InlineData(RecorderState.Ready, RecorderState.Initializing, true)]
+    [InlineData(RecorderState.Ready, RecorderState.Stopping, true)]
+    [InlineData(RecorderState.Ready, RecorderState.Paused, false)]
+    [InlineData(RecorderState.Initializing, RecorderState.Initializing, false)]
     [InlineData(RecorderState.Initializing, RecorderState.Recording, true)]
     [InlineData(RecorderState.Recording, RecorderState.Restarting, true)]
+    [InlineData(RecorderState.Recording, RecorderState.Pausing, true)]
+    [InlineData(RecorderState.Restarting, RecorderState.Pausing, true)]
+    [InlineData(RecorderState.Pausing, RecorderState.Paused, true)]
+    [InlineData(RecorderState.Pausing, RecorderState.Stopping, true)]
+    [InlineData(RecorderState.Paused, RecorderState.Initializing, true)]
+    [InlineData(RecorderState.Paused, RecorderState.Stopping, true)]
+    [InlineData(RecorderState.Paused, RecorderState.Recording, false)]
     [InlineData(RecorderState.Restarting, RecorderState.Recording, true)]
     [InlineData(RecorderState.Recording, RecorderState.Error, true)]
     [InlineData(RecorderState.Error, RecorderState.Error, true)]
@@ -168,7 +180,7 @@ public sealed class RestartPolicyAndWatchdogTests
     [InlineData(RecorderState.Stopped, RecorderState.Restarting, false)]
     public void RecorderStateMachine_TransitionTable(RecorderState from, RecorderState to, bool allowed)
     {
-        Assert.Equal(allowed, RecorderService.CanTransition(from, to));
+        Assert.Equal(allowed, RecorderStateMachine.CanTransition(from, to));
     }
 
     private sealed class FakeTarget : IProgressTracked

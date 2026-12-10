@@ -558,4 +558,236 @@ public sealed class InfrastructureTests : IDisposable
         Assert.False(installed);
         Assert.Equal("do-not-touch", File.ReadAllText(victimFile));
     }
+
+    [Fact]
+    public async Task SingleInstance_StopListeningDuringShutdown_LetsRelaunchTakeOverInsteadOfActivating()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        string privateDir = Path.Combine(_tempDir, "ipc-stop");
+        SingleInstanceCoordinator primary = UnixSingleInstance.Acquire(privateDir).Instance!;
+        primary.StartListening();
+
+        // Simulate App.DetachActivation() stopping the listener while teardown runs, then disposing the lock shortly after.
+        primary.StopListening();
+        Task delayedRelease = Task.Run(async () =>
+        {
+            await Task.Delay(150);
+            primary.Dispose();
+        });
+
+        SingleInstanceResult relaunch = UnixSingleInstance.Acquire(privateDir, takeOverWait: TimeSpan.FromSeconds(3));
+        await delayedRelease;
+        using SingleInstanceCoordinator? taken = relaunch.Instance;
+
+        Assert.Equal(SingleInstanceOutcome.Acquired, relaunch.Outcome);
+        Assert.NotNull(taken);
+    }
+
+    [Fact]
+    public async Task SingleInstance_PrimaryStartsListeningShortlyAfterSecondLaunch_ActivatesInsteadOfUnresponsive()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        string privateDir = Path.Combine(_tempDir, "ipc-boot");
+        using SingleInstanceCoordinator primary = UnixSingleInstance.Acquire(privateDir).Instance!;
+        var activated = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        primary.ActivationRequested += () => activated.TrySetResult();
+
+        // Primary finishes booting and binds its socket 150ms after the second instance starts waiting.
+        Task delayedListen = Task.Run(async () =>
+        {
+            await Task.Delay(150);
+            primary.StartListening();
+        });
+
+        SingleInstanceResult second = UnixSingleInstance.Acquire(privateDir, takeOverWait: TimeSpan.FromSeconds(3));
+        await delayedListen;
+
+        Assert.Equal(SingleInstanceOutcome.ActivatedExisting, second.Outcome);
+        await activated.Task.WaitAsync(TimeSpan.FromSeconds(3));
+    }
+
+    [Fact]
+    public void SingleInstance_UnixResolvePrivateDirectory_UsesFallbacksAndRejectsSharedTemp()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        string resolved = UnixSingleInstance.ResolvePrivateDirectory(
+            getEnv: _ => "/tmp/evil",
+            dirExists: _ => true,
+            getSpecialFolder: folder => folder == Environment.SpecialFolder.LocalApplicationData
+                ? "/tmp"
+                : "/home/student");
+
+        Assert.Equal("/home/student/.local/share/p3-rec", resolved);
+    }
+
+    [Fact]
+    public void SingleInstance_WindowsMutexNameAndNonceValidation_EnforcesIsolationAndHexFormat()
+    {
+        string alice = WindowsSingleInstance.BuildScopedMutexName("FairPlay", "alice");
+        string bob = WindowsSingleInstance.BuildScopedMutexName("FairPlay", "bob");
+        Assert.StartsWith(@"Local\FairPlay-", alice, StringComparison.Ordinal);
+        Assert.NotEqual(alice, bob);
+
+        Assert.True(WindowsSingleInstance.IsValidNonce("0123456789abcdef0123456789abcdef"));
+        Assert.False(WindowsSingleInstance.IsValidNonce("too-short"));
+        Assert.False(WindowsSingleInstance.IsValidNonce(@"..\evil-pipe-name-0123456789abcd"));
+    }
+
+    [Fact]
+    public void EnsurePrivateDirectory_TrailingSlashOnSymlink_IsRejected()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        string realDir = Path.Combine(_tempDir, "real-dir");
+        Directory.CreateDirectory(realDir);
+        string linkDir = Path.Combine(_tempDir, "link-dir");
+        Directory.CreateSymbolicLink(linkDir, realDir);
+
+        Assert.Throws<UnauthorizedAccessException>(() =>
+            UserPrivatePaths.EnsurePrivateDirectory(linkDir + "/"));
+    }
+
+    [Fact]
+    public void DesktopShortcutInstaller_LinuxCallsTrustCallbackAfterInstall()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        string fakeDesktop = Path.Combine(_tempDir, "trust-desktop");
+        Directory.CreateDirectory(fakeDesktop);
+        string? trustedPath = null;
+        int trustedBytes = 0;
+
+        var installer = new DesktopShortcutInstaller(
+            OSPlatform.Linux,
+            fakeDesktop,
+            NullRecorderDiagnostics.Instance,
+            (path, bytes) =>
+            {
+                trustedPath = path;
+                trustedBytes = bytes.Length;
+            });
+
+        Assert.True(installer.EnsureInstalled());
+        Assert.Equal(Path.Combine(fakeDesktop, "fairplay.desktop"), trustedPath);
+        Assert.True(trustedBytes > 0);
+    }
+
+    [Fact]
+    public void SingleInstance_AcquireWithTakeOver_DeterministicRetrySucceedsOnLateSignalOrUnresponsive()
+    {
+        var time = new ManualTimeProvider();
+        int signalAttempts = 0;
+
+        SingleInstanceResult lateActivated = SingleInstanceCoordinator.AcquireWithTakeOver(
+            tryAcquire: _ => null,
+            trySignal: () => ++signalAttempts >= 3,
+            waitBudget: TimeSpan.FromSeconds(1),
+            diagnostics: NullRecorderDiagnostics.Instance,
+            timeProvider: time,
+            sleep: d => time.Advance(d));
+
+        Assert.Equal(SingleInstanceOutcome.ActivatedExisting, lateActivated.Outcome);
+        Assert.Equal(3, signalAttempts);
+
+        SingleInstanceResult unresponsive = SingleInstanceCoordinator.AcquireWithTakeOver(
+            tryAcquire: _ => null,
+            trySignal: () => false,
+            waitBudget: TimeSpan.FromSeconds(1),
+            diagnostics: NullRecorderDiagnostics.Instance,
+            timeProvider: time,
+            sleep: d => time.Advance(d));
+
+        Assert.Equal(SingleInstanceOutcome.ExistingUnresponsive, unresponsive.Outcome);
+    }
+
+    [Fact]
+    public void Win32_ReadRawMachinePath_ReturnsNonEmptyOnWindows()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        string? rawPath = Win32.ReadRawMachinePath();
+        Assert.False(string.IsNullOrWhiteSpace(rawPath));
+    }
+
+    [Fact]
+    public async Task FileRecordingStorage_LinuxRejectsCharacterDeviceAndReaderlessFifoWithoutBlocking()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            return;
+        }
+
+        var storage = new FileRecordingStorage(missingFileRetries: 0);
+
+        // Seekable character device (/dev/null) must be rejected by statx S_IFREG check.
+        var devEx = await Assert.ThrowsAsync<RecordingStorageException>(() => storage.OpenWriteAsync("/dev/null"));
+        Assert.Contains("not a regular file", devEx.Message, StringComparison.OrdinalIgnoreCase);
+
+        // Readerless FIFO must fail fast via O_NONBLOCK (ENXIO -> RecordingStorageException), never hanging.
+        string fifoPath = Path.Combine(_tempDir, "test.fifo");
+        using (var proc = System.Diagnostics.Process.Start("mkfifo", fifoPath))
+        {
+            proc?.WaitForExit(2000);
+        }
+
+        if (File.Exists(fifoPath))
+        {
+            var fifoEx = await Assert.ThrowsAsync<RecordingStorageException>(() =>
+                storage.OpenWriteAsync(fifoPath).WaitAsync(TimeSpan.FromSeconds(2)));
+            Assert.Contains("not a regular file", fifoEx.Message, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    [Fact]
+    public async Task FileRecordingStorage_LinuxRejectsIntermediateDirectorySymlinkBeneathShareRoot()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            return;
+        }
+
+        string shareRoot = Path.Combine(_tempDir, "share-root");
+        string outsideDir = Path.Combine(_tempDir, "outside");
+        Directory.CreateDirectory(shareRoot);
+        Directory.CreateDirectory(outsideDir);
+        File.WriteAllBytes(Path.Combine(outsideDir, "rec.ts"), []);
+
+        string symlinkSubdir = Path.Combine(shareRoot, "course-link");
+        Directory.CreateSymbolicLink(symlinkSubdir, outsideDir);
+
+        var storage = new FileRecordingStorage(
+            missingFileRetries: 0,
+            allowedRootPrefixes: [shareRoot + Path.DirectorySeparatorChar]);
+
+        await Assert.ThrowsAsync<RecordingStorageException>(() =>
+            storage.OpenWriteAsync(Path.Combine(symlinkSubdir, "rec.ts")));
+
+        // Root prefix "/" must also preserve the openat(..., O_NOFOLLOW) walk rather than trimming to "".
+        var rootPrefixStorage = new FileRecordingStorage(
+            missingFileRetries: 0,
+            allowedRootPrefixes: ["/"]);
+        await Assert.ThrowsAsync<RecordingStorageException>(() =>
+            rootPrefixStorage.OpenWriteAsync(Path.Combine(symlinkSubdir, "rec.ts")));
+    }
 }

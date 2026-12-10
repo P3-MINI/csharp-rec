@@ -27,25 +27,30 @@ internal interface IExitUi
 /// </summary>
 internal sealed class ShutdownCoordinator
 {
-    private readonly RecorderHost _recorders;
+    private readonly IRecorderHost _recorders;
     private readonly IExitUi _ui;
     private readonly TimeSpan _maxTeardownWait;
     private readonly IRecorderDiagnostics _diagnostics;
+    private readonly TimeProvider _timeProvider;
     private int _exiting;
     private int _selfShutdownInitiated;
+    private int _osShutdownHandled;
 
     public ShutdownCoordinator(
-        RecorderHost recorders,
+        IRecorderHost recorders,
         IExitUi ui,
         TimeSpan maxTeardownWait,
-        IRecorderDiagnostics? diagnostics = null)
+        IRecorderDiagnostics? diagnostics = null,
+        TimeProvider? timeProvider = null)
     {
         ArgumentNullException.ThrowIfNull(recorders);
         ArgumentNullException.ThrowIfNull(ui);
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(maxTeardownWait, TimeSpan.Zero, nameof(maxTeardownWait));
         _recorders = recorders;
         _ui = ui;
         _maxTeardownWait = maxTeardownWait;
         _diagnostics = diagnostics ?? NullRecorderDiagnostics.Instance;
+        _timeProvider = timeProvider ?? TimeProvider.System;
     }
 
     public bool IsExiting => Volatile.Read(ref _exiting) != 0;
@@ -74,7 +79,7 @@ internal sealed class ShutdownCoordinator
 
         try
         {
-            await _recorders.ShutdownAsync().WaitAsync(_maxTeardownWait).ConfigureAwait(false);
+            await _recorders.ShutdownAsync().WaitAsync(_maxTeardownWait, _timeProvider).ConfigureAwait(false);
         }
         catch (TimeoutException)
         {
@@ -95,7 +100,8 @@ internal sealed class ShutdownCoordinator
     /// <summary>Handles the OS/session ending. Blocks up to the teardown limit to flush the recording.</summary>
     public void HandleOsShutdownRequested()
     {
-        if (Volatile.Read(ref _selfShutdownInitiated) != 0)
+        if (Volatile.Read(ref _selfShutdownInitiated) != 0 ||
+            Interlocked.Exchange(ref _osShutdownHandled, 1) != 0)
         {
             return;
         }
@@ -103,14 +109,19 @@ internal sealed class ShutdownCoordinator
         Interlocked.Exchange(ref _exiting, 1);
         _diagnostics.Info("OS/session shutdown requested; saving the recording.");
         _recorders.BeginShutdown();
-        _ui.PrepareForOsShutdown();
+
+        // UI preparation must never prevent recorder flushing during OS shutdown.
+        IgnoreErrors(_ui.PrepareForOsShutdown);
 
         try
         {
-            if (!Task.Run(_recorders.ShutdownAsync).Wait(_maxTeardownWait))
-            {
-                _diagnostics.Warn("Recording teardown did not finish before OS shutdown continued.");
-            }
+            Task.Run(() => _recorders.ShutdownAsync().WaitAsync(_maxTeardownWait, _timeProvider))
+                .GetAwaiter()
+                .GetResult();
+        }
+        catch (TimeoutException)
+        {
+            _diagnostics.Warn("Recording teardown did not finish before OS shutdown continued.");
         }
         catch (Exception ex)
         {
@@ -118,7 +129,19 @@ internal sealed class ShutdownCoordinator
             _diagnostics.Error("Recording teardown failed during OS shutdown.", ex);
         }
 
-        _ui.ReleaseUi();
+        IgnoreErrors(_ui.ReleaseUi);
+    }
+
+    private static void IgnoreErrors(Action action)
+    {
+        try
+        {
+            action();
+        }
+        catch
+        {
+            // UI may already be shutting down.
+        }
     }
 
     private static async Task IgnoreErrorsAsync(Task task)

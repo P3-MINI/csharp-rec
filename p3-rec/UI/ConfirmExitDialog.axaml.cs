@@ -8,7 +8,7 @@ public partial class ConfirmExitDialog : Window
 {
     // Kept for the Avalonia XAML previewer.
     public ConfirmExitDialog()
-        : this(MainWindowViewModel.GetExitPrompt(ExitConfirmationKind.StopRecording)!)
+        : this(ExitConfirmationCatalog.GetExitPrompt(ExitConfirmationKind.StopRecording)!)
     {
     }
 
@@ -17,6 +17,7 @@ public partial class ConfirmExitDialog : Window
         ArgumentNullException.ThrowIfNull(prompt);
         DataContext = prompt;
         InitializeComponent();
+        Opened += (_, _) => KeepButton.Focus();
     }
 
     private void OnKeepClick(object? sender, RoutedEventArgs e) => Close(false);

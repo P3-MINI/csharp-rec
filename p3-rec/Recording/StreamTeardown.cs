@@ -7,19 +7,20 @@ internal static class StreamTeardown
     public static async Task DisposeAsync(
         Stream output,
         bool flushFirst,
-        RecorderOptions options,
+        TimeSpan flushDisposeTimeout,
         TimeProvider timeProvider,
         IRecorderDiagnostics diagnostics)
     {
         if (flushFirst)
         {
-            using var flushCts = new CancellationTokenSource(options.FlushDisposeTimeout, timeProvider);
+            var flushCts = new CancellationTokenSource(flushDisposeTimeout, timeProvider);
+            CancellationToken flushToken = flushCts.Token;
             // Thread pool + bounded wait: a flush on a hung share can block synchronously.
-            Task flushTask = Task.Run(() => output.FlushAsync(flushCts.Token), CancellationToken.None);
-            ObserveFault(flushTask);
+            Task flushTask = Task.Run(() => output.FlushAsync(flushToken), CancellationToken.None);
+            AsyncCleanup.ObserveFaultAndDispose(flushTask, flushCts);
             try
             {
-                await flushTask.WaitAsync(options.FlushDisposeTimeout, timeProvider).ConfigureAwait(false);
+                await flushTask.WaitAsync(flushDisposeTimeout, timeProvider).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -28,22 +29,14 @@ internal static class StreamTeardown
         }
 
         Task disposeTask = Task.Run(() => output.DisposeAsync().AsTask(), CancellationToken.None);
-        ObserveFault(disposeTask);
+        AsyncCleanup.ObserveFault(disposeTask);
         try
         {
-            await disposeTask.WaitAsync(options.FlushDisposeTimeout, timeProvider).ConfigureAwait(false);
+            await disposeTask.WaitAsync(flushDisposeTimeout, timeProvider).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
             diagnostics.Warn($"Stream dispose timed out or failed during teardown ({ex.GetType().Name}).");
         }
     }
-
-    /// <summary>Marks a fire-and-forget task's exception as observed so it never surfaces as unobserved.</summary>
-    public static void ObserveFault(Task task) =>
-        _ = task.ContinueWith(
-            static t => _ = t.Exception,
-            CancellationToken.None,
-            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
-            TaskScheduler.Default);
 }

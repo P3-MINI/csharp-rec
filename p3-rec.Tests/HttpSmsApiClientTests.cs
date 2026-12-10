@@ -160,16 +160,21 @@ public sealed class HttpSmsApiClientTests
     [Fact]
     public async Task CreateRecordingAsync_StalledBodyReadAfterHeaders_ThrowsTimeoutException()
     {
+        var time = new ManualTimeProvider();
         byte[] body = Encoding.UTF8.GetBytes("""{"filename":"a.ts","path":{"linux":"/home2/samba/a.ts"}}""");
         var handler = new FakeHttpMessageHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
         {
-            Content = new ChunkedBytesHttpContent(body, delayBeforeBody: TimeSpan.FromSeconds(5))
+            Content = new ChunkedBytesHttpContent(body, delayBeforeBody: TimeSpan.FromSeconds(30))
         }));
 
-        var options = RecorderOptions.Default with { HttpTimeout = TimeSpan.FromMilliseconds(80) };
-        using var client = HttpSmsApiClient.Create(options, handler);
+        var options = RecorderOptions.Default with { HttpTimeout = TimeSpan.FromSeconds(15) };
+        using var client = HttpSmsApiClient.Create(options, handler, timeProvider: time);
 
-        var ex = await Assert.ThrowsAsync<SmsApiException>(() => client.CreateRecordingAsync("student1"));
+        Task<SmsCreateRecordingResponse> requestTask = client.CreateRecordingAsync("student1");
+        await time.WaitForActiveTimerAsync(TimeSpan.FromSeconds(2));
+        time.Advance(TimeSpan.FromSeconds(15));
+
+        var ex = await Assert.ThrowsAsync<SmsApiException>(() => requestTask.WaitAsync(TimeSpan.FromSeconds(2)));
         Assert.Equal(SmsApiFailureKind.Timeout, ex.Kind);
     }
 
@@ -200,7 +205,8 @@ public sealed class HttpSmsApiClientTests
         var ex = await Assert.ThrowsAsync<SmsApiException>(() => client.CreateRecordingAsync("student1"));
 
         Assert.Equal(SmsApiFailureKind.Network, ex.Kind);
-        Assert.Equal("Connection refused", ex.Message);
+        Assert.Equal("Network connection error", ex.Message);
+        Assert.DoesNotContain("Connection refused", ex.Message, StringComparison.Ordinal);
         Assert.IsType<HttpRequestException>(ex.InnerException);
     }
 
@@ -209,5 +215,57 @@ public sealed class HttpSmsApiClientTests
     {
         using var http = new HttpClient();
         Assert.Throws<ArgumentException>(() => new HttpSmsApiClient(http, new Uri("http://sms.mini.pw.edu.pl/")));
+    }
+
+    [Theory]
+    [InlineData(HttpRequestError.NameResolutionError, "resolve")]
+    [InlineData(HttpRequestError.ConnectionError, "connect")]
+    [InlineData(HttpRequestError.SecureConnectionError, "HTTPS")]
+    [InlineData(HttpRequestError.ProxyTunnelError, "Proxy")]
+    public async Task CreateRecordingAsync_TypedHttpRequestErrors_ReturnStudentFriendlyMessages(
+        HttpRequestError errorKind,
+        string expectedSubstring)
+    {
+        var handler = new FakeHttpMessageHandler((_, _) =>
+            Task.FromException<HttpResponseMessage>(
+                new HttpRequestException(errorKind, "Raw technical error, see inner exception.")));
+
+        using var client = HttpSmsApiClient.Create(RecorderOptions.Default, handler);
+        var ex = await Assert.ThrowsAsync<SmsApiException>(() => client.CreateRecordingAsync("student1"));
+
+        Assert.Equal(SmsApiFailureKind.Network, ex.Kind);
+        Assert.Contains(expectedSubstring, ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("inner exception", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task CreateRecordingAsync_BodyReadIoError_ReturnsSanitizedNetworkMessage()
+    {
+        var handler = new FakeHttpMessageHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new ThrowingBodyHttpContent(new IOException("Raw internal socket failure, see inner exception."))
+        }));
+
+        using var client = HttpSmsApiClient.Create(RecorderOptions.Default, handler);
+        var ex = await Assert.ThrowsAsync<SmsApiException>(() => client.CreateRecordingAsync("student1"));
+
+        Assert.Equal(SmsApiFailureKind.Network, ex.Kind);
+        Assert.DoesNotContain("inner exception", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("Raw internal", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private sealed class ThrowingBodyHttpContent(Exception exception) : HttpContent
+    {
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) =>
+            Task.FromException(exception);
+
+        protected override Task<Stream> CreateContentReadStreamAsync() =>
+            Task.FromException<Stream>(exception);
+
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 0;
+            return false;
+        }
     }
 }

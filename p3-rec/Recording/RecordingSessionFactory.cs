@@ -62,7 +62,7 @@ internal sealed class RecordingSessionFactory
 
         if (cancellationToken.IsCancellationRequested)
         {
-            await StreamTeardown.DisposeAsync(output, flushFirst: true, _options, _timeProvider, _diagnostics)
+            await StreamTeardown.DisposeAsync(output, flushFirst: true, _options.FlushDisposeTimeout, _timeProvider, _diagnostics)
                 .ConfigureAwait(false);
             return SessionStartResult.Canceled;
         }
@@ -75,7 +75,7 @@ internal sealed class RecordingSessionFactory
         catch (Exception ex)
         {
             _diagnostics.Error("Failed to start ffmpeg.", ex);
-            await StreamTeardown.DisposeAsync(output, flushFirst: true, _options, _timeProvider, _diagnostics)
+            await StreamTeardown.DisposeAsync(output, flushFirst: true, _options.FlushDisposeTimeout, _timeProvider, _diagnostics)
                 .ConfigureAwait(false);
             return SessionStartResult.Failed(DescribeStartFailure(ex));
         }
@@ -109,16 +109,24 @@ internal sealed class RecordingSessionFactory
     }
 
     private static string DescribeStartFailure(Exception ex) =>
-        ex is FFmpegStartException ? ex.Message : $"Failed to start ffmpeg: {ex.Message}";
+        ex is FFmpegStartException
+            ? ex.Message
+            : "Failed to start ffmpeg. Please tell your TA (details are in the log).";
 
     private async Task<(Stream? Output, string? Error)> OpenOutputAsync(
         string recordingPath,
         CancellationToken cancellationToken)
     {
         // Run on the thread pool and bound it: opening a file on a hung SMB/NFS share blocks synchronously.
+        var timeoutCts = new CancellationTokenSource(_options.StorageOpenTimeout, _timeProvider);
+        var openTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
+        CancellationToken openToken = openTimeoutCts.Token;
+
         Task<Stream> openTask = Task.Run(
-            () => _storage.OpenWriteAsync(recordingPath, cancellationToken),
+            () => _storage.OpenWriteAsync(recordingPath, openToken),
             CancellationToken.None);
+        AsyncCleanup.ObserveFaultAndDispose(openTask, openTimeoutCts);
+        AsyncCleanup.ObserveFaultAndDispose(openTask, timeoutCts);
         try
         {
             Stream output = await openTask
@@ -136,6 +144,12 @@ internal sealed class RecordingSessionFactory
         {
             DisposeLateStream(openTask);
             return (null, null);
+        }
+        catch (OperationCanceledException) when (openToken.IsCancellationRequested)
+        {
+            DisposeLateStream(openTask);
+            _diagnostics.Warn("Opening recording storage timed out.");
+            return (null, "Recording storage did not respond. Check that the network share is reachable.");
         }
         catch (RecordingStorageException ex)
         {
@@ -171,6 +185,6 @@ internal sealed class RecordingSessionFactory
                 }
             },
             CancellationToken.None,
-            TaskContinuationOptions.ExecuteSynchronously,
+            TaskContinuationOptions.None,
             TaskScheduler.Default);
 }

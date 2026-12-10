@@ -2,15 +2,21 @@ using Avalonia;
 
 namespace p3_rec;
 
-internal static partial class Program
+internal static class Program
 {
     [STAThread]
     public static int Main(string[] args)
     {
-        if (args.Length > 0 && OperatingSystem.IsWindows())
+        if (OperatingSystem.IsWindows())
         {
-            // WinExe detaches from cmd/PowerShell; re-attach so --help/--version/usage print visibly.
-            TryAttachParentConsole();
+            // Harden process-wide DLL search order before any Win32/Avalonia native DLL loads.
+            TryHardenWindowsDllSearch();
+
+            if (args.Length > 0)
+            {
+                // WinExe detaches from cmd/PowerShell; re-attach so --help/--version/usage print visibly.
+                TryAttachParentConsole();
+            }
         }
 
         CliParseResult parsed = ParseArgs(args);
@@ -33,7 +39,9 @@ internal static partial class Program
             SingleInstanceResult instance;
             try
             {
-                instance = SingleInstanceCoordinator.Acquire(diagnostics);
+                instance = OperatingSystem.IsWindows()
+                    ? WindowsSingleInstance.Acquire(baseName: null, diagnostics)
+                    : UnixSingleInstance.Acquire(UnixSingleInstance.ResolvePrivateDirectory(), diagnostics);
             }
             catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
             {
@@ -63,15 +71,16 @@ internal static partial class Program
             DesktopShortcutInstaller.CreateDefault(environment, diagnostics).EnsureInstalled();
         }
 
+        // Share one HttpSmsApiClient for the lifetime of the app so Retry reuses sockets and disposes cleanly at exit.
+        using HttpSmsApiClient? sharedApiClient = parsed.UseMock ? null : HttpSmsApiClient.Create();
         using (singleInstance)
         {
-            Func<IRecorderService> factory = CreateRecorderFactory(parsed, diagnostics);
+            Func<IRecorderService> factory = CreateRecorderFactory(parsed, environment, sharedApiClient, diagnostics);
 
             AppBuilder.Configure(() => new App(
                     factory,
                     environment,
                     singleInstance,
-                    diagnostics.LogFilePath,
                     parsed.UseMock,
                     diagnostics))
                 .UsePlatformDetect()
@@ -175,16 +184,20 @@ internal static partial class Program
         return new CliParseResult(ExitCode: null, useMock, mockError, mockRestart, mockDelay);
     }
 
-    private static Func<IRecorderService> CreateRecorderFactory(CliParseResult parsed, IRecorderDiagnostics diagnostics)
+    private static Func<IRecorderService> CreateRecorderFactory(
+        CliParseResult parsed,
+        IHostEnvironment environment,
+        HttpSmsApiClient? sharedApiClient,
+        IRecorderDiagnostics diagnostics)
     {
 #if DEBUG
         if (parsed.UseMock)
         {
             var scenario = new MockScenarioOptions(parsed.MockDelay, parsed.MockError, parsed.MockRestart);
-            return () => MockRecorderFactory.Create(scenario: scenario, diagnostics: diagnostics);
+            return () => MockRecorderFactory.Create(environment: environment, scenario: scenario, diagnostics: diagnostics);
         }
 #endif
-        return () => RecorderCompositionRoot.CreateProduction(diagnostics: diagnostics);
+        return () => RecorderCompositionRoot.CreateProduction(sharedApiClient!, environment, diagnostics: diagnostics);
     }
 
     private static void WriteHelp(TextWriter writer)
@@ -199,6 +212,18 @@ internal static partial class Program
         writer.WriteLine("  --mock-restart  [DEBUG] Simulate an abrupt ffmpeg crash and recovery in mock mode");
         writer.WriteLine("  --mock-delay    [DEBUG] Simulate slow initialization (2s) in mock mode");
 #endif
+    }
+
+    private static void TryHardenWindowsDllSearch()
+    {
+        try
+        {
+            Win32.SetDefaultDllDirectories(Win32.LoadLibrarySearchDefaultDirs);
+        }
+        catch
+        {
+            // Best effort on older Windows builds.
+        }
     }
 
     private static void TryAttachParentConsole()

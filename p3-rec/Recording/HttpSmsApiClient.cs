@@ -107,7 +107,7 @@ public sealed class HttpSmsApiClient : ISmsApiClient, IDisposable
         }
         catch (Exception ex) when (ex is HttpRequestException or IOException)
         {
-            throw new SmsApiException(SmsApiFailureKind.Network, ex.Message, ex);
+            throw new SmsApiException(SmsApiFailureKind.Network, DescribeNetworkFailure(ex), ex);
         }
 
         using (response)
@@ -126,7 +126,7 @@ public sealed class HttpSmsApiClient : ISmsApiClient, IDisposable
             }
             catch (Exception ex) when (ex is HttpRequestException or IOException)
             {
-                throw new SmsApiException(SmsApiFailureKind.Network, ex.Message, ex);
+                throw new SmsApiException(SmsApiFailureKind.Network, DescribeNetworkFailure(ex), ex);
             }
 
             ReadOnlySpan<byte> jsonSpan = bodyBytes;
@@ -185,6 +185,28 @@ public sealed class HttpSmsApiClient : ISmsApiClient, IDisposable
         {
             _httpClient.Dispose();
         }
+    }
+
+    internal static string DescribeNetworkFailure(Exception ex)
+    {
+        if (ex is HttpRequestException httpEx)
+        {
+            return httpEx.HttpRequestError switch
+            {
+                HttpRequestError.NameResolutionError => "Cannot resolve server address",
+                HttpRequestError.ConnectionError => "Cannot connect to server",
+                HttpRequestError.SecureConnectionError => "Secure HTTPS connection failed",
+                HttpRequestError.ProxyTunnelError => "Proxy connection failed",
+                HttpRequestError.ResponseEnded => "Connection closed unexpectedly",
+                HttpRequestError.InvalidResponse => "Server sent an invalid HTTP response",
+                HttpRequestError.HttpProtocolError => "HTTP protocol error",
+                HttpRequestError.VersionNegotiationError => "HTTP version negotiation failed",
+                HttpRequestError.UserAuthenticationError => "Proxy or server authentication failed",
+                _ => "Network connection error"
+            };
+        }
+
+        return "Network I/O error";
     }
 
     internal static string SanitizeServerText(string value, int maxLength)

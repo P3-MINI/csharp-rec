@@ -1,7 +1,9 @@
+using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Media;
 using Avalonia.Media.Immutable;
 using Avalonia.Platform;
+using Avalonia.Threading;
 
 namespace p3_rec;
 
@@ -13,16 +15,32 @@ namespace p3_rec;
 internal sealed class RecordingBorderOverlay : IDisposable
 {
     private static readonly IBrush BorderBrush = new ImmutableSolidColorBrush(Color.Parse("#FACC15"));
+    private static readonly TimeSpan RebuildDebounce = TimeSpan.FromMilliseconds(200);
+    private static readonly TimeSpan X11RaiseInterval = TimeSpan.FromSeconds(2);
 
     private readonly Window _hostWindow;
+    private readonly IRecorderDiagnostics _diagnostics;
+    private readonly DispatcherTimer _rebuildTimer;
+    private readonly DispatcherTimer? _x11RaiseTimer;
     private readonly List<Window> _edgeWindows = [];
     private bool _visible;
+    private bool _closingProgrammatically;
     private bool _disposed;
 
-    public RecordingBorderOverlay(Window hostWindow)
+    public RecordingBorderOverlay(Window hostWindow, IRecorderDiagnostics? diagnostics = null)
     {
         ArgumentNullException.ThrowIfNull(hostWindow);
         _hostWindow = hostWindow;
+        _diagnostics = diagnostics ?? NullRecorderDiagnostics.Instance;
+        _rebuildTimer = new DispatcherTimer { Interval = RebuildDebounce };
+        _rebuildTimer.Tick += OnRebuildTimerTick;
+        if (OperatingSystem.IsLinux())
+        {
+            // Keep override-redirect strips above newly raised windows on non-composited/tiling X11 WMs.
+            _x11RaiseTimer = new DispatcherTimer { Interval = X11RaiseInterval };
+            _x11RaiseTimer.Tick += OnX11RaiseTimerTick;
+        }
+
         _hostWindow.Screens.Changed += OnScreensChanged;
     }
 
@@ -39,12 +57,15 @@ internal sealed class RecordingBorderOverlay : IDisposable
         }
 
         _visible = true;
-        RebuildEdgeWindows();
+        RebuildEdgeWindowsSafely();
+        _x11RaiseTimer?.Start();
     }
 
     public void Hide()
     {
         _visible = false;
+        _rebuildTimer.Stop();
+        _x11RaiseTimer?.Stop();
         CloseEdgeWindows();
     }
 
@@ -57,15 +78,59 @@ internal sealed class RecordingBorderOverlay : IDisposable
 
         _disposed = true;
         _visible = false;
+        _rebuildTimer.Stop();
+        _rebuildTimer.Tick -= OnRebuildTimerTick;
+        if (_x11RaiseTimer is not null)
+        {
+            _x11RaiseTimer.Stop();
+            _x11RaiseTimer.Tick -= OnX11RaiseTimerTick;
+        }
+
         _hostWindow.Screens.Changed -= OnScreensChanged;
         CloseEdgeWindows();
     }
 
-    private void OnScreensChanged(object? sender, EventArgs e)
+    private void OnScreensChanged(object? sender, EventArgs e) => ScheduleRebuild();
+
+    private void ScheduleRebuild()
     {
+        if (!_visible || _disposed)
+        {
+            return;
+        }
+
+        // Collapse RandR / multi-monitor / WM_DPICHANGED bursts into one rebuild after the OS finishes resizing.
+        _rebuildTimer.Stop();
+        _rebuildTimer.Start();
+    }
+
+    private void OnRebuildTimerTick(object? sender, EventArgs e)
+    {
+        _rebuildTimer.Stop();
         if (_visible && !_disposed)
         {
+            RebuildEdgeWindowsSafely();
+        }
+    }
+
+    private void OnX11RaiseTimerTick(object? sender, EventArgs e)
+    {
+        if (_visible && !_disposed && _edgeWindows.Count > 0)
+        {
+            NativeOverlayInterop.RaiseAllX11(_edgeWindows);
+        }
+    }
+
+    private void RebuildEdgeWindowsSafely()
+    {
+        try
+        {
             RebuildEdgeWindows();
+        }
+        catch (Exception ex)
+        {
+            _diagnostics.Warn($"Recording border overlay could not be displayed ({ex.GetType().Name}).");
+            CloseEdgeWindows();
         }
     }
 
@@ -79,19 +144,31 @@ internal sealed class RecordingBorderOverlay : IDisposable
             screens = [primary];
         }
 
+        using NativeOverlayInterop.BatchSession batch = NativeOverlayInterop.BeginBatch();
+
+        // Mirrored displays report identical Bounds; draw only one border per distinct monitor rectangle.
+        var seenBounds = new HashSet<PixelRect>();
         foreach (Screen screen in screens)
         {
-            ScreenBorderEdge[] edges = ScreenBorderGeometry.ComputeMonitorEdges(screen.Bounds, screen.Scaling);
+            if (!seenBounds.Add(screen.Bounds))
+            {
+                continue;
+            }
+
+            double expectedScale = screen.Scaling > 0 ? screen.Scaling : 1.0;
+            ScreenBorderEdge[] edges = ScreenBorderGeometry.ComputeMonitorEdges(screen.Bounds, expectedScale);
             foreach (ScreenBorderEdge edge in edges)
             {
-                Window strip = CreateEdgeWindow(edge);
+                Window strip = CreateEdgeWindow(edge, expectedScale, batch);
                 _edgeWindows.Add(strip);
+                NativeOverlayInterop.PrepareBeforeShow(strip, edge, batch);
+                batch.Flush();
                 strip.Show();
             }
         }
     }
 
-    private static Window CreateEdgeWindow(ScreenBorderEdge edge)
+    private Window CreateEdgeWindow(ScreenBorderEdge edge, double expectedScale, NativeOverlayInterop.BatchSession batch)
     {
         var window = new Window
         {
@@ -101,7 +178,9 @@ internal sealed class RecordingBorderOverlay : IDisposable
             ShowActivated = false,
             Focusable = false,
             IsHitTestVisible = false,
-            CanResize = false,
+            // Leave CanResize=true (no decorations + empty input shape prevent user resizing) so X11Window
+            // does not lock truncated PMinSize==PMaxSize hints on fractional HiDPI displays.
+            CanResize = true,
             Topmost = true,
             WindowStartupLocation = WindowStartupLocation.Manual,
             Background = BorderBrush,
@@ -112,24 +191,81 @@ internal sealed class RecordingBorderOverlay : IDisposable
             Position = edge.Position
         };
 
-        window.Opened += (_, _) => NativeOverlayInterop.MakeClickThroughOverlay(window.TryGetPlatformHandle(), edge);
+        window.Opened += (_, _) =>
+        {
+            NativeOverlayInterop.ApplyAfterOpen(window.TryGetPlatformHandle(), edge, batch);
+            if (OperatingSystem.IsLinux())
+            {
+                // Re-apply exact-pixel XMoveResizeWindow after Avalonia flushes its own X11 connection,
+                // preventing Avalonia's truncated HiDPI XResizeWindow from racing BatchSession's socket.
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (_visible && !_disposed && window.IsVisible)
+                    {
+                        NativeOverlayInterop.ApplyAfterOpen(window.TryGetPlatformHandle(), edge);
+                    }
+                }, DispatcherPriority.Background);
+            }
+        };
+        window.ScalingChanged += (_, _) =>
+        {
+            if (!_visible || _disposed)
+            {
+                return;
+            }
+
+            // If WM_DPICHANGED merely converged onto expectedScale (mixed-DPI initial move), re-pin exact
+            // pixel bounds after Avalonia's suggested-rect SetWindowPos instead of triggering a rebuild loop.
+            if (Math.Abs(window.DesktopScaling - expectedScale) < 0.001)
+            {
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (_visible && !_disposed)
+                    {
+                        NativeOverlayInterop.ApplyAfterOpen(window.TryGetPlatformHandle(), edge);
+                    }
+                });
+            }
+            else
+            {
+                ScheduleRebuild();
+            }
+        };
+        window.Closing += (_, e) =>
+        {
+            if (!_closingProgrammatically && _visible && !_disposed &&
+                e.CloseReason is not (WindowCloseReason.ApplicationShutdown or WindowCloseReason.OSShutdown))
+            {
+                e.Cancel = true;
+            }
+        };
+        window.Closed += (_, _) => _edgeWindows.Remove(window);
         return window;
     }
 
     private void CloseEdgeWindows()
     {
-        foreach (Window window in _edgeWindows)
+        Window[] snapshot = _edgeWindows.ToArray();
+        _edgeWindows.Clear();
+
+        _closingProgrammatically = true;
+        try
         {
-            try
+            foreach (Window window in snapshot)
             {
-                window.Close();
-            }
-            catch
-            {
-                // Ignore window close errors during teardown.
+                try
+                {
+                    window.Close();
+                }
+                catch
+                {
+                    // Ignore window close errors during teardown.
+                }
             }
         }
-
-        _edgeWindows.Clear();
+        finally
+        {
+            _closingProgrammatically = false;
+        }
     }
 }

@@ -18,7 +18,7 @@ if not exist "%APP_EXE%" (
     exit /b 1
 )
 
-start "" "%APP_EXE%"
+start "" /D "%SystemRoot%" "%APP_EXE%"
 if errorlevel 1 (
     echo Failed to launch FairPlay Recorder. Please inform your TA.
     pause

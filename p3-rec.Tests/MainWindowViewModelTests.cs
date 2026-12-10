@@ -111,19 +111,22 @@ public sealed class MainWindowViewModelTests
         stub.EmitRaw(new RecorderStateSnapshot(1, RecorderState.Recording, "lab-01", 0, 8, 0, null));
         stub.EmitRaw(new RecorderStateSnapshot(2, RecorderState.Restarting, "lab-01", 0, 8, 0, null, IsPlannedRestart: true));
 
-        Assert.Equal("Restarting recording (display changed)...", vm.StatusText);
+        Assert.Equal("Restarting (display changed)...", vm.StatusText);
         Assert.Equal(StatusKind.Busy, vm.StatusKind);
-        Assert.Contains("Screen layout changed", vm.HintText, StringComparison.Ordinal);
+        Assert.Contains("Display changed", vm.HintText, StringComparison.Ordinal);
         Assert.False(vm.IsErrorVisible);
 
         stub.EmitRaw(new RecorderStateSnapshot(3, RecorderState.Restarting, "lab-01", 1, 8, 1, null));
-        Assert.Equal("Restarting recording (attempt 1 of 8)...", vm.StatusText);
+        Assert.Equal("Restarting (attempt 1 of 8)...", vm.StatusText);
     }
 
     [Theory]
+    [InlineData(RecorderState.Ready, StatusKind.Ready)]
     [InlineData(RecorderState.Initializing, StatusKind.Busy)]
     [InlineData(RecorderState.Recording, StatusKind.Recording)]
     [InlineData(RecorderState.Restarting, StatusKind.Busy)]
+    [InlineData(RecorderState.Pausing, StatusKind.Busy)]
+    [InlineData(RecorderState.Paused, StatusKind.Paused)]
     [InlineData(RecorderState.Stopping, StatusKind.Busy)]
     [InlineData(RecorderState.Stopped, StatusKind.Stopped)]
     [InlineData(RecorderState.Error, StatusKind.Error)]
@@ -138,9 +141,12 @@ public sealed class MainWindowViewModelTests
     }
 
     [Theory]
+    [InlineData(RecorderState.Ready, ExitConfirmationKind.None)]
     [InlineData(RecorderState.Initializing, ExitConfirmationKind.CancelStartup)]
     [InlineData(RecorderState.Recording, ExitConfirmationKind.StopRecording)]
     [InlineData(RecorderState.Restarting, ExitConfirmationKind.StopRecording)]
+    [InlineData(RecorderState.Pausing, ExitConfirmationKind.StopRecording)]
+    [InlineData(RecorderState.Paused, ExitConfirmationKind.ExitWhilePaused)]
     [InlineData(RecorderState.Error, ExitConfirmationKind.ExitWithoutRecording)]
     [InlineData(RecorderState.Stopped, ExitConfirmationKind.None)]
     public void ViewModel_ExitConfirmationCoversErrorState(RecorderState state, ExitConfirmationKind expected)
@@ -157,14 +163,14 @@ public sealed class MainWindowViewModelTests
     [Fact]
     public void ExitPrompts_HaveExamFacingWording()
     {
-        ExitPrompt error = MainWindowViewModel.GetExitPrompt(ExitConfirmationKind.ExitWithoutRecording)!;
-        ExitPrompt stop = MainWindowViewModel.GetExitPrompt(ExitConfirmationKind.StopRecording)!;
+        ExitPrompt error = ExitConfirmationCatalog.GetExitPrompt(ExitConfirmationKind.ExitWithoutRecording)!;
+        ExitPrompt stop = ExitConfirmationCatalog.GetExitPrompt(ExitConfirmationKind.StopRecording)!;
 
         Assert.Contains("NOT active", error.Detail, StringComparison.Ordinal);
         Assert.Contains("TA", error.Detail, StringComparison.Ordinal);
         Assert.Equal("Keep Recording", stop.KeepLabel);
         Assert.Equal("Stop & Exit", stop.ExitLabel);
-        Assert.Null(MainWindowViewModel.GetExitPrompt(ExitConfirmationKind.None));
+        Assert.Null(ExitConfirmationCatalog.GetExitPrompt(ExitConfirmationKind.None));
     }
 
     [Fact]
@@ -255,7 +261,7 @@ public sealed class MainWindowViewModelTests
         Assert.Equal(WindowCloseDecision.Cancel, withTray.EvaluateClosing(allowClose: false, isOsOrAppShutdown: false));
 
         stub.Push(RecorderState.Error, error: "boom");
-        Assert.Equal(WindowCloseDecision.ConfirmExitFromError, withTray.EvaluateClosing(allowClose: false, isOsOrAppShutdown: false));
+        Assert.Equal(WindowCloseDecision.ConfirmExit, withTray.EvaluateClosing(allowClose: false, isOsOrAppShutdown: false));
 
         stub.Push(RecorderState.Stopped);
         Assert.Equal(WindowCloseDecision.RequestExit, withTray.EvaluateClosing(allowClose: false, isOsOrAppShutdown: false));
@@ -346,8 +352,114 @@ public sealed class MainWindowViewModelTests
         Assert.Empty(ScreenBorderGeometry.ComputeMonitorEdges(new Avalonia.PixelRect(0, 0, 1920, -1), 1.0));
     }
 
+    [Fact]
+    public void ViewModel_ReadyPausingPausedAndResume_ProjectControlsPromptsAndCumulativeElapsed()
+    {
+        var stub = new StubRecorder();
+        using var vm = new MainWindowViewModel(stub, new ImmediateUiDispatcher(), new FakeHostEnvironment());
+
+        // Ready state: Start visible, Exit without confirmation, tray action = Start Recording.
+        stub.Push(RecorderState.Ready);
+        Assert.Equal(StatusKind.Ready, vm.StatusKind);
+        Assert.Equal("Ready to record", vm.StatusText);
+        Assert.True(vm.IsStartVisible);
+        Assert.False(vm.IsPauseVisible);
+        Assert.False(vm.IsResumeVisible);
+        Assert.False(vm.IsHideVisible);
+        Assert.False(vm.IsTimerActive);
+        Assert.False(vm.RequiresExitConfirmation);
+        Assert.Equal("Exit", vm.StopButtonText);
+        Assert.Equal(TrayRecordAction.Start, vm.TrayRecordAction);
+        Assert.Equal("Start Recording", vm.TrayRecordActionText);
+        Assert.Equal(WindowCloseDecision.RequestExit, vm.EvaluateClosing(allowClose: false, isOsOrAppShutdown: false));
+
+        // Recording: Pause enabled, Start/Resume hidden.
+        stub.Elapsed = TimeSpan.FromSeconds(75);
+        stub.Push(RecorderState.Recording);
+        Assert.False(vm.IsStartVisible);
+        Assert.True(vm.IsPauseVisible);
+        Assert.True(vm.IsPauseEnabled);
+        Assert.True(vm.CanPause);
+        Assert.Equal(TrayRecordAction.Pause, vm.TrayRecordAction);
+        Assert.Equal("Pause Recording", vm.TrayRecordActionText);
+
+        // Pausing: busy indicator, controls disabled, closing canceled, still requires exit confirmation.
+        stub.Push(RecorderState.Pausing);
+        Assert.True(vm.IsBusy);
+        Assert.False(vm.IsPauseEnabled);
+        Assert.False(vm.IsStopEnabled);
+        Assert.False(vm.IsTimerActive);
+        Assert.Equal(TrayRecordAction.None, vm.TrayRecordAction);
+        Assert.Equal(ExitConfirmationKind.StopRecording, vm.ExitConfirmation);
+        Assert.Equal(WindowCloseDecision.Cancel, vm.EvaluateClosing(allowClose: false, isOsOrAppShutdown: false));
+
+        // Paused: Resume visible, Elapsed frozen, Exit requires confirmation.
+        stub.Push(RecorderState.Paused);
+        Assert.Equal(StatusKind.Paused, vm.StatusKind);
+        Assert.Equal("Recording paused", vm.StatusText);
+        Assert.True(vm.IsResumeVisible);
+        Assert.False(vm.IsPauseVisible);
+        Assert.False(vm.IsTimerActive);
+        Assert.Equal("00:01:15", vm.ElapsedText);
+        Assert.Equal(ExitConfirmationKind.ExitWhilePaused, vm.ExitConfirmation);
+        Assert.True(vm.RequiresExitConfirmation);
+        Assert.Equal(TrayRecordAction.Resume, vm.TrayRecordAction);
+        Assert.Equal("Resume Recording", vm.TrayRecordActionText);
+        Assert.Equal(WindowCloseDecision.ConfirmExit, vm.EvaluateClosing(allowClose: false, isOsOrAppShutdown: false));
+
+        // Resuming (Initializing with non-zero elapsed) preserves the frozen elapsed instead of flashing "—".
+        stub.Push(RecorderState.Initializing);
+        Assert.Equal("00:01:15", vm.ElapsedText);
+
+        // MarkStoppingRequested clears TrayRecordAction immediately.
+        vm.MarkStoppingRequested();
+        Assert.Equal(TrayRecordAction.None, vm.TrayRecordAction);
+        Assert.Null(vm.TrayRecordActionText);
+
+        // Prompts for Pause and ExitWhilePaused carry clear exam-facing copy.
+        Assert.Contains("NOT be recorded", ExitConfirmationCatalog.PausePrompt.Detail, StringComparison.Ordinal);
+        ExitPrompt pausedExit = ExitConfirmationCatalog.GetExitPrompt(ExitConfirmationKind.ExitWhilePaused)!;
+        Assert.Contains("paused", pausedExit.Heading, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void ViewModel_DisableTray_FallsBackToMinimizeAndUpdatesHints()
+    {
+        var stub = new StubRecorder();
+        using var vm = new MainWindowViewModel(stub, new ImmediateUiDispatcher(), new FakeHostEnvironment(), trayAvailable: true);
+        stub.Push(RecorderState.Recording);
+        Assert.True(vm.TrayAvailable);
+        Assert.Equal("Hide to Tray", vm.HideButtonText);
+        Assert.Equal(WindowCloseDecision.HideToTray, vm.EvaluateClosing(allowClose: false, isOsOrAppShutdown: false));
+
+        vm.DisableTray();
+
+        Assert.False(vm.TrayAvailable);
+        Assert.Equal("Minimize", vm.HideButtonText);
+        Assert.Contains("minimizes", vm.HintText, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(WindowCloseDecision.Minimize, vm.EvaluateClosing(allowClose: false, isOsOrAppShutdown: false));
+    }
+
     private sealed class DeferredDispatcher(Queue<Action> queue) : IUiDispatcher
     {
         public void Post(Action action) => queue.Enqueue(action);
+
+        public Task InvokeAsync(Action action)
+        {
+            var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            queue.Enqueue(() =>
+            {
+                try
+                {
+                    action();
+                    tcs.TrySetResult();
+                }
+                catch (Exception ex)
+                {
+                    tcs.TrySetException(ex);
+                }
+            });
+            return tcs.Task;
+        }
     }
 }

@@ -25,8 +25,10 @@ internal sealed class RecordingSession : IProgressTracked
     private readonly IRecorderDiagnostics _diagnostics;
     private readonly Action<RecordingSession, SessionInterruption, Exception?> _onInterrupted;
     private readonly CancellationTokenSource _copyCts = new();
+    private readonly Lock _stopLock = new();
 
     private Task? _copyTask;
+    private Task<bool>? _stopTask;
     private long _lastProgressTimestamp;
     private int _stopping;
 
@@ -95,32 +97,60 @@ internal sealed class RecordingSession : IProgressTracked
 
     /// <summary>
     /// Stops ffmpeg (graceful 'q', or kill when <paramref name="forceKill"/> or the copy already faulted),
-    /// drains the copy loop and closes the output, every step bounded. Idempotent.
+    /// drains the copy loop and closes the output, every step bounded. Idempotent: concurrent callers
+    /// await the same in-flight teardown task.
     /// Returns true when draining the copy loop timed out.
     /// </summary>
-    public async Task<bool> StopAsync(bool forceKill = false)
+    public Task<bool> StopAsync(bool forceKill = false)
     {
-        if (Interlocked.Exchange(ref _stopping, 1) != 0)
+        TaskCompletionSource<bool> tcs;
+        lock (_stopLock)
         {
-            return false;
+            if (_stopTask is not null)
+            {
+                return _stopTask;
+            }
+
+            Volatile.Write(ref _stopping, 1);
+            tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _stopTask = tcs.Task;
         }
 
+        _ = RunStopAsync(forceKill, tcs);
+        return tcs.Task;
+    }
+
+    private async Task RunStopAsync(bool forceKill, TaskCompletionSource<bool> tcs)
+    {
+        try
+        {
+            bool timedOut = await StopCoreAsync(forceKill).ConfigureAwait(false);
+            tcs.TrySetResult(timedOut);
+        }
+        catch (Exception ex)
+        {
+            tcs.TrySetException(ex);
+        }
+    }
+
+    private async Task<bool> StopCoreAsync(bool forceKill)
+    {
         _process.Exited -= OnProcessExited;
         Task? copyTask = _copyTask;
         bool killImmediately = forceKill || copyTask is { IsFaulted: true };
 
-        await StopProcessAsync(killImmediately).ConfigureAwait(false);
+        bool wasKilled = await StopProcessAsync(killImmediately).ConfigureAwait(false);
 
         bool copyTimedOut = false;
-        bool copyCompleted = copyTask is null;
         if (copyTask is not null)
         {
             try
             {
                 // A killed/stalled ffmpeg has nothing worth waiting for; a normally ended one may still be draining its tail.
-                TimeSpan drainTimeout = killImmediately ? _options.CopyDrainTimeout : _options.ExitDrainTimeout;
+                TimeSpan drainTimeout = (killImmediately || wasKilled)
+                    ? _options.CopyDrainTimeout
+                    : _options.ExitDrainTimeout;
                 await copyTask.WaitAsync(drainTimeout, _timeProvider).ConfigureAwait(false);
-                copyCompleted = true;
             }
             catch (TimeoutException)
             {
@@ -139,16 +169,15 @@ internal sealed class RecordingSession : IProgressTracked
                 try
                 {
                     await copyTask.WaitAsync(CancelGraceWindow, _timeProvider).ConfigureAwait(false);
-                    copyCompleted = true;
                 }
                 catch
                 {
-                    copyCompleted = copyTask.IsCompleted;
+                    // Proceed with teardown after grace window.
                 }
             }
             catch
             {
-                copyCompleted = true;
+                // Copy task already faulted or canceled.
             }
         }
 
@@ -161,14 +190,12 @@ internal sealed class RecordingSession : IProgressTracked
             // Ignore process dispose errors.
         }
 
-        await StreamTeardown.DisposeAsync(_output, flushFirst: copyCompleted, _options, _timeProvider, _diagnostics)
+        bool flushOutput = copyTask is null || copyTask.IsCompletedSuccessfully;
+        await StreamTeardown.DisposeAsync(_output, flushFirst: flushOutput, _options.FlushDisposeTimeout, _timeProvider, _diagnostics)
             .ConfigureAwait(false);
 
-        // Only dispose the CTS once the copy loop no longer references its token.
-        if (copyCompleted)
-        {
-            _copyCts.Dispose();
-        }
+        // Dispose _copyCts only once MonitorCopyAsync (Completion) is done reading its token.
+        AsyncCleanup.ObserveFaultAndDispose(Completion, _copyCts);
 
         return copyTimedOut;
     }
@@ -178,20 +205,20 @@ internal sealed class RecordingSession : IProgressTracked
             ? $"ffmpeg exited unexpectedly:{Environment.NewLine}{lastErrorLine}"
             : $"ffmpeg exited unexpectedly (exit code {exitCode}).";
 
-    private async Task StopProcessAsync(bool killImmediately)
+    private async Task<bool> StopProcessAsync(bool killImmediately)
     {
         try
         {
             if (_process.HasExited)
             {
-                return;
+                return false;
             }
 
             if (killImmediately)
             {
                 _process.KillTree();
                 await _process.WaitForExitAsync(_options.KillTimeout).ConfigureAwait(false);
-                return;
+                return true;
             }
 
             _process.SendQuit();
@@ -199,11 +226,15 @@ internal sealed class RecordingSession : IProgressTracked
             {
                 _process.KillTree();
                 await _process.WaitForExitAsync(_options.KillTimeout).ConfigureAwait(false);
+                return true;
             }
+
+            return false;
         }
         catch (Exception ex)
         {
             _diagnostics.Warn($"Error stopping ffmpeg process ({ex.GetType().Name}).");
+            return killImmediately;
         }
     }
 
@@ -220,6 +251,21 @@ internal sealed class RecordingSession : IProgressTracked
         try
         {
             await copyTask.ConfigureAwait(false);
+            if (!copyToken.IsCancellationRequested && Volatile.Read(ref _stopping) == 0)
+            {
+                // Clean stdout EOF while still running: wait briefly for process exit so ExitCode populates,
+                // then report FFmpegExited (or Stalled/forceKill if ffmpeg closed stdout but stayed alive).
+                bool exited = _process.HasExited ||
+                    await _process.WaitForExitAsync(CancelGraceWindow, copyToken).ConfigureAwait(false);
+
+                if (!copyToken.IsCancellationRequested && Volatile.Read(ref _stopping) == 0)
+                {
+                    _onInterrupted(
+                        this,
+                        exited ? SessionInterruption.FFmpegExited : SessionInterruption.Stalled,
+                        null);
+                }
+            }
         }
         catch (OperationCanceledException) when (copyToken.IsCancellationRequested || Volatile.Read(ref _stopping) != 0)
         {

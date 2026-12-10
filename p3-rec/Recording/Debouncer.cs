@@ -25,11 +25,16 @@ internal sealed class Debouncer : IDisposable
     /// </summary>
     public async Task<bool> WaitAsync(CancellationToken cancellationToken)
     {
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return false;
+        }
+
         CancellationTokenSource mine;
         CancellationToken token;
         lock (_lock)
         {
-            if (_disposed)
+            if (_disposed || cancellationToken.IsCancellationRequested)
             {
                 return false;
             }

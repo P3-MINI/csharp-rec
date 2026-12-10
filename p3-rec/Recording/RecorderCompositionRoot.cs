@@ -3,15 +3,18 @@ namespace p3_rec;
 internal static class RecorderCompositionRoot
 {
     public static RecorderService CreateProduction(
+        ISmsApiClient apiClient,
+        IHostEnvironment environment,
         RecorderOptions? options = null,
         IRecorderDiagnostics? diagnostics = null)
     {
+        ArgumentNullException.ThrowIfNull(apiClient);
+        ArgumentNullException.ThrowIfNull(environment);
+
         options ??= RecorderOptions.Default;
         options.Validate();
 
         IRecorderDiagnostics diag = diagnostics ?? FileRecorderDiagnostics.CreateDefault();
-        var apiClient = HttpSmsApiClient.Create(options);
-        var environment = new SystemHostEnvironment();
         // Same prefixes the path validator accepts, so a validated path never trips the symlink walk at the share root.
         var storage = new FileRecordingStorage(
             options.CopyBufferSize,
@@ -26,7 +29,6 @@ internal static class RecorderCompositionRoot
             environment,
             options,
             TimeProvider.System,
-            diag,
-            ownsApiClient: true);
+            diag);
     }
 }

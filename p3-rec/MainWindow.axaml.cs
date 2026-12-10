@@ -3,46 +3,50 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Interactivity;
-using Avalonia.Layout;
-using Avalonia.Media;
 using Avalonia.Threading;
 
 namespace p3_rec;
 
 public partial class MainWindow : Window
 {
+    private enum ConfirmationPurpose
+    {
+        None,
+        Exit,
+        Pause
+    }
+
     private readonly MainWindowViewModel _viewModel;
-    private readonly Func<bool, Task> _requestExitAsync;
-    private readonly Func<Task> _requestRetryAsync;
+    private readonly IRecorderShellCommands _commands;
     private readonly DispatcherTimer _timer;
 
     private Window? _activeConfirmDialog;
     private Task<bool>? _activeConfirmTask;
+    private ConfirmationPurpose _activeConfirmPurpose;
+    private ExitConfirmationKind _activeConfirmExitKind;
     private int _copyRequestId;
     private bool _closed;
 
     public bool AllowClose { get; set; }
 
+    public bool HasActiveConfirmationDialog => _activeConfirmDialog is not null || _activeConfirmTask is not null;
+
+    public event Action? ConfirmationDialogStateChanged;
+
     public MainWindow()
         : this(
             new MainWindowViewModel(new DesignRecorderService(), AvaloniaUiDispatcher.Instance, new SystemHostEnvironment()),
-            static _ => Task.CompletedTask,
-            static () => Task.CompletedTask)
+            NoOpShellCommands.Instance)
     {
     }
 
-    public MainWindow(
-        MainWindowViewModel viewModel,
-        Func<bool, Task> requestExitAsync,
-        Func<Task> requestRetryAsync)
+    public MainWindow(MainWindowViewModel viewModel, IRecorderShellCommands commands)
     {
         ArgumentNullException.ThrowIfNull(viewModel);
-        ArgumentNullException.ThrowIfNull(requestExitAsync);
-        ArgumentNullException.ThrowIfNull(requestRetryAsync);
+        ArgumentNullException.ThrowIfNull(commands);
 
         _viewModel = viewModel;
-        _requestExitAsync = requestExitAsync;
-        _requestRetryAsync = requestRetryAsync;
+        _commands = commands;
 
         DataContext = _viewModel;
         InitializeComponent();
@@ -56,6 +60,23 @@ public partial class MainWindow : Window
 
         _viewModel.PropertyChanged += OnViewModelPropertyChanged;
         _viewModel.ErrorTransitioned += OnErrorTransitioned;
+        Opened += OnWindowOpened;
+    }
+
+    private void OnWindowOpened(object? sender, EventArgs e)
+    {
+        if (_viewModel.IsStartVisible)
+        {
+            StartButton.Focus();
+        }
+        else if (_viewModel.IsResumeVisible)
+        {
+            ResumeButton.Focus();
+        }
+        else if (_viewModel.IsRetryVisible)
+        {
+            RetryButton.Focus();
+        }
     }
 
     public void RestoreAndFocus()
@@ -83,6 +104,7 @@ public partial class MainWindow : Window
         }
 
         Activate();
+        _activeConfirmDialog?.Activate();
     }
 
     /// <summary>Label for a "toggle window" command reflecting what <see cref="ToggleVisibility"/> will do.</summary>
@@ -111,7 +133,9 @@ public partial class MainWindow : Window
 
     private bool IsShownOnScreen => IsVisible && WindowState != WindowState.Minimized;
 
-    private bool CanHide => _viewModel is { IsHideVisible: true, IsHideEnabled: true };
+    private bool CanHide =>
+        !HasActiveConfirmationDialog &&
+        _viewModel is { IsHideVisible: true, IsHideEnabled: true };
 
     public void CloseConfirmationDialog()
     {
@@ -129,7 +153,7 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// Asks the student to confirm exiting when the current state needs it (active recording, startup, or Error).
+    /// Asks the student to confirm exiting when the current state needs it (active recording, startup, Paused, or Error).
     /// Returns true when exiting may proceed. Concurrent callers share the one open dialog.
     /// </summary>
     public Task<bool> ConfirmExitAsync()
@@ -144,24 +168,70 @@ public partial class MainWindow : Window
             return Task.FromResult(true);
         }
 
-        if (_activeConfirmTask is not null)
+        return ShowPromptAsync(
+            ConfirmationPurpose.Exit,
+            () =>
+            {
+                ExitConfirmationKind kind = _viewModel.ExitConfirmation;
+                _activeConfirmExitKind = kind;
+                return ExitConfirmationCatalog.GetExitPrompt(kind);
+            },
+            resultWhenPromptGone: !_closed,
+            exitKind: _viewModel.ExitConfirmation);
+    }
+
+    /// <summary>
+    /// Asks the student to confirm pausing an active recording. Returns true only when confirmed while still pausable.
+    /// </summary>
+    public async Task<bool> ConfirmPauseAsync()
+    {
+        if (_closed || !_viewModel.CanPause)
         {
-            _activeConfirmDialog?.Activate();
-            return _activeConfirmTask;
+            return false;
         }
 
-        Task<bool> task = ShowConfirmationDialogCoreAsync();
+        bool confirmed = await ShowPromptAsync(
+            ConfirmationPurpose.Pause,
+            () => _viewModel.CanPause ? ExitConfirmationCatalog.PausePrompt : null,
+            resultWhenPromptGone: false);
+
+        return confirmed && !_closed && _viewModel.CanPause;
+    }
+
+    private Task<bool> ShowPromptAsync(
+        ConfirmationPurpose purpose,
+        Func<ExitPrompt?> getPrompt,
+        bool resultWhenPromptGone,
+        ExitConfirmationKind exitKind = ExitConfirmationKind.None)
+    {
+        if (_activeConfirmTask is not null)
+        {
+            RestoreAndFocus();
+            return _activeConfirmPurpose == purpose ? _activeConfirmTask : Task.FromResult(false);
+        }
+
+        _activeConfirmPurpose = purpose;
+        _activeConfirmExitKind = exitKind;
+        Task<bool> task = ShowConfirmationDialogCoreAsync(getPrompt, resultWhenPromptGone);
         // Only remember a dialog that is still open: a task that already finished (e.g. ShowDialog threw
-        // synchronously) would otherwise be returned to every later caller and disable exiting for good.
+        // synchronously) would otherwise be returned to every later caller and disable prompts for good.
         if (!task.IsCompleted)
         {
             _activeConfirmTask = task;
+            ConfirmationDialogStateChanged?.Invoke();
+        }
+        else
+        {
+            _activeConfirmPurpose = ConfirmationPurpose.None;
+            _activeConfirmExitKind = ExitConfirmationKind.None;
         }
 
         return task;
     }
 
-    private async Task<bool> ShowConfirmationDialogCoreAsync()
+    private async Task<bool> ShowConfirmationDialogCoreAsync(
+        Func<ExitPrompt?> getPrompt,
+        bool resultWhenPromptGone)
     {
         try
         {
@@ -175,24 +245,28 @@ public partial class MainWindow : Window
             }
 
             // Re-read after yielding: the state may have changed while the window was being shown.
-            if (_closed || MainWindowViewModel.GetExitPrompt(_viewModel.ExitConfirmation) is not ExitPrompt prompt)
+            if (_closed || getPrompt() is not ExitPrompt prompt)
             {
-                return !_closed;
+                return !_closed && resultWhenPromptGone;
             }
 
-            if (!IsVisible)
+            if (!IsShownOnScreen)
             {
                 RestoreAndFocus();
             }
 
             var dialog = new ConfirmExitDialog(prompt) { Icon = Icon };
             _activeConfirmDialog = dialog;
+            ConfirmationDialogStateChanged?.Invoke();
             return await dialog.ShowDialog<bool>(this);
         }
         finally
         {
             _activeConfirmDialog = null;
             _activeConfirmTask = null;
+            _activeConfirmPurpose = ConfirmationPurpose.None;
+            _activeConfirmExitKind = ExitConfirmationKind.None;
+            ConfirmationDialogStateChanged?.Invoke();
         }
     }
 
@@ -214,16 +288,37 @@ public partial class MainWindow : Window
                 _timer.Stop();
             }
         }
+        else if (e.PropertyName == nameof(MainWindowViewModel.CanPause) &&
+                 !_viewModel.CanPause &&
+                 _activeConfirmPurpose == ConfirmationPurpose.Pause)
+        {
+            // Dismiss obsolete "Pause Recording?" dialog immediately if recording errors or stops underneath it.
+            CloseConfirmationDialog();
+        }
+        else if (e.PropertyName == nameof(MainWindowViewModel.State) &&
+                 _activeConfirmPurpose == ConfirmationPurpose.Exit &&
+                 _activeConfirmExitKind == ExitConfirmationKind.CancelStartup &&
+                 _viewModel.ExitConfirmation != ExitConfirmationKind.CancelStartup)
+        {
+            // Dismiss obsolete "Cancel Startup?" modal once startup finishes (e.g. Initializing -> Recording).
+            CloseConfirmationDialog();
+        }
     }
 
     private void OnErrorTransitioned()
     {
+        // Dismiss any stale Pause or "Stop Recording?" modal so the red Error banner is never obscured by outdated copy.
+        if (_activeConfirmPurpose is ConfirmationPurpose.Pause or ConfirmationPurpose.Exit)
+        {
+            CloseConfirmationDialog();
+        }
+
         RestoreAndFocus();
     }
 
     protected override void OnKeyDown(KeyEventArgs e)
     {
-        if (e.Key == Key.Escape && _viewModel.IsHideVisible && _viewModel.IsHideEnabled)
+        if (e.Key == Key.Escape && CanHide)
         {
             HideOrMinimize();
             e.Handled = true;
@@ -236,6 +331,13 @@ public partial class MainWindow : Window
     protected override void OnClosing(WindowClosingEventArgs e)
     {
         bool isOsOrAppShutdown = e.CloseReason is WindowCloseReason.ApplicationShutdown or WindowCloseReason.OSShutdown;
+        if (!AllowClose && !isOsOrAppShutdown && HasActiveConfirmationDialog)
+        {
+            e.Cancel = true;
+            RestoreAndFocus();
+            return;
+        }
+
         WindowCloseDecision decision = _viewModel.EvaluateClosing(AllowClose, isOsOrAppShutdown);
 
         switch (decision)
@@ -259,13 +361,14 @@ public partial class MainWindow : Window
                 _ = RequestExitSafelyAsync(requireConfirmation: false);
                 return;
 
-            case WindowCloseDecision.ConfirmExitFromError:
+            case WindowCloseDecision.ConfirmExit:
                 e.Cancel = true;
-                _ = ConfirmAndExitFromErrorAsync();
+                _ = RequestExitSafelyAsync(requireConfirmation: true);
                 return;
 
             case WindowCloseDecision.AllowClose:
                 _closed = true;
+                Opened -= OnWindowOpened;
                 CloseConfirmationDialog();
                 _timer.Stop();
                 _timer.Tick -= OnTimerTick;
@@ -276,23 +379,13 @@ public partial class MainWindow : Window
         }
     }
 
-    private async Task ConfirmAndExitFromErrorAsync()
-    {
-        try
-        {
-            if (await ConfirmExitAsync())
-            {
-                await _requestExitAsync(false);
-            }
-        }
-        catch
-        {
-            // Exit handler owns final shutdown.
-        }
-    }
-
     private void HideOrMinimize()
     {
+        if (!CanHide)
+        {
+            return;
+        }
+
         if (_viewModel.TrayAvailable)
         {
             Hide();
@@ -303,22 +396,21 @@ public partial class MainWindow : Window
         }
     }
 
-    private void OnHideClick(object? sender, RoutedEventArgs e)
-    {
-        HideOrMinimize();
-    }
+    private void OnStartClick(object? sender, RoutedEventArgs e) => _ = RunSafelyAsync(_commands.RequestStartAsync);
 
-    private void OnStopClick(object? sender, RoutedEventArgs e)
-    {
-        _ = RequestExitSafelyAsync(requireConfirmation: true);
-    }
+    private void OnPauseClick(object? sender, RoutedEventArgs e) => _ = RunSafelyAsync(_commands.RequestPauseAsync);
 
-    private void OnRetryClick(object? sender, RoutedEventArgs e)
-    {
-        _ = RequestRetrySafelyAsync();
-    }
+    private void OnResumeClick(object? sender, RoutedEventArgs e) => _ = RunSafelyAsync(_commands.RequestResumeAsync);
 
-    private async void OnCopyDetailsClick(object? sender, RoutedEventArgs e)
+    private void OnHideClick(object? sender, RoutedEventArgs e) => HideOrMinimize();
+
+    private void OnStopClick(object? sender, RoutedEventArgs e) => _ = RequestExitSafelyAsync(requireConfirmation: true);
+
+    private void OnRetryClick(object? sender, RoutedEventArgs e) => _ = RunSafelyAsync(_commands.RequestRetryAsync);
+
+    private void OnCopyDetailsClick(object? sender, RoutedEventArgs e) => _ = CopyDetailsSafelyAsync();
+
+    private async Task CopyDetailsSafelyAsync()
     {
         int requestId = Interlocked.Increment(ref _copyRequestId);
         bool copied = false;
@@ -336,17 +428,24 @@ public partial class MainWindow : Window
             copied = false;
         }
 
-        if (_closed || Volatile.Read(ref _copyRequestId) != requestId)
+        try
         {
-            return;
+            if (_closed || Volatile.Read(ref _copyRequestId) != requestId)
+            {
+                return;
+            }
+
+            CopyDetailsButton.Content = copied ? "Copied!" : "Copy failed — select text above";
+            await Task.Delay(TimeSpan.FromSeconds(copied ? 2 : 3));
+
+            if (!_closed && Volatile.Read(ref _copyRequestId) == requestId)
+            {
+                CopyDetailsButton.Content = "Copy Details";
+            }
         }
-
-        CopyDetailsButton.Content = copied ? "Copied!" : "Copy failed — select text above";
-        await Task.Delay(TimeSpan.FromSeconds(copied ? 2 : 3));
-
-        if (!_closed && Volatile.Read(ref _copyRequestId) == requestId)
+        catch
         {
-            CopyDetailsButton.Content = "Copy Details";
+            // Never let clipboard feedback UI updates crash the window.
         }
     }
 
@@ -354,7 +453,7 @@ public partial class MainWindow : Window
     {
         try
         {
-            await _requestExitAsync(requireConfirmation);
+            await _commands.RequestExitAsync(requireConfirmation);
         }
         catch
         {
@@ -362,15 +461,15 @@ public partial class MainWindow : Window
         }
     }
 
-    private async Task RequestRetrySafelyAsync()
+    private static async Task RunSafelyAsync(Func<Task> action)
     {
         try
         {
-            await _requestRetryAsync();
+            await action();
         }
         catch
         {
-            // Retry handler manages recorder errors.
+            // Recorder / shell handlers manage their own errors.
         }
     }
 
@@ -379,6 +478,16 @@ public partial class MainWindow : Window
         public string Username => "student";
         public TimeSpan Elapsed => TimeSpan.Zero;
         public event Action<RecorderStateSnapshot>? StateChanged { add { } remove { } }
-        public RecorderStateSnapshot GetSnapshot() => new(0, RecorderState.Initializing, "lab-pc", 0, 8, 0, null);
+        public RecorderStateSnapshot GetSnapshot() => new(0, RecorderState.Ready, "lab-pc", 0, 8, 0, null);
+    }
+
+    private sealed class NoOpShellCommands : IRecorderShellCommands
+    {
+        public static NoOpShellCommands Instance { get; } = new();
+        public Task RequestStartAsync() => Task.CompletedTask;
+        public Task RequestPauseAsync() => Task.CompletedTask;
+        public Task RequestResumeAsync() => Task.CompletedTask;
+        public Task RequestRetryAsync() => Task.CompletedTask;
+        public Task RequestExitAsync(bool requireConfirmation) => Task.CompletedTask;
     }
 }

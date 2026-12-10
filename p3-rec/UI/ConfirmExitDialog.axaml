@@ -18,7 +18,8 @@
                    TextWrapping="Wrap"
                    Opacity="0.85" />
         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8">
-            <Button Classes="accent"
+            <Button x:Name="KeepButton"
+                    Classes="accent"
                     IsDefault="True"
                     IsCancel="True"
                     Content="{Binding KeepLabel}"

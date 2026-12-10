@@ -12,6 +12,28 @@ internal static partial class X11
     public const int ShapeSet = 0;
     public const int ShapeInput = 2;
     public const int Unsorted = 0;
+    public const nuint CWOverrideRedirect = 1 << 9;
+
+    // Standard LP64 XSetWindowAttributes layout from <X11/Xlib.h>.
+    [StructLayout(LayoutKind.Sequential)]
+    public struct XSetWindowAttributes
+    {
+        public nint BackgroundPixmap;
+        public nuint BackgroundPixel;
+        public nint BorderPixmap;
+        public nuint BorderPixel;
+        public int BitGravity;
+        public int WinGravity;
+        public int BackingStore;
+        public nuint BackingPlanes;
+        public nuint BackingPixel;
+        public int SaveUnder;
+        public nint EventMask;
+        public nint DoNotPropagateMask;
+        public int OverrideRedirect;
+        public nint Colormap;
+        public nint Cursor;
+    }
 
     [LibraryImport(LibX11)]
     public static partial nint XOpenDisplay(nint displayName);
@@ -37,13 +59,17 @@ internal static partial class X11
         int nElements);
 
     [LibraryImport(LibX11)]
-    public static partial int XUnmapWindow(nint display, nint window);
-
-    [LibraryImport(LibX11)]
-    public static partial int XMapWindow(nint display, nint window);
+    public static partial int XChangeWindowAttributes(
+        nint display,
+        nint window,
+        nuint valueMask,
+        ref XSetWindowAttributes attributes);
 
     [LibraryImport(LibX11)]
     public static partial int XMoveResizeWindow(nint display, nint window, int x, int y, uint width, uint height);
+
+    [LibraryImport(LibX11)]
+    public static partial int XRaiseWindow(nint display, nint window);
 
     [LibraryImport(LibXext)]
     public static partial void XShapeCombineRectangles(

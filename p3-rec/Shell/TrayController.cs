@@ -5,31 +5,38 @@ using Avalonia.Controls;
 namespace p3_rec;
 
 /// <summary>
-/// Presents recorder status outside the main window content: the tray icon, tooltip and menu,
-/// and the window/taskbar icon. Commands are delegated to the window and the exit callback.
+/// Presents recorder status outside the main window content: the window/taskbar icon,
+/// and (when the desktop provides a tray host) the tray icon, tooltip, and menu.
 /// </summary>
 internal sealed class TrayController : IDisposable
 {
     private readonly Application _application;
     private readonly MainWindow _window;
     private readonly MainWindowViewModel _viewModel;
+    private readonly IRecorderShellCommands _commands;
     private readonly Func<bool> _isExiting;
     private readonly Dictionary<StatusKind, WindowIcon> _icons;
-    private readonly NativeMenuItem _statusItem;
-    private readonly NativeMenuItem _toggleItem;
-    private readonly NativeMenuItem _stopItem;
+    private NativeMenuItem? _statusItem;
+    private NativeMenuItem? _toggleItem;
+    private NativeMenuItem? _recordActionItem;
+    private NativeMenuItem? _stopItem;
     private TrayIcon? _trayIcon;
+
+    public bool IsTrayRegistered { get; }
 
     public TrayController(
         Application application,
         MainWindow window,
         MainWindowViewModel viewModel,
+        IRecorderShellCommands commands,
         Func<bool> isExiting,
-        Action requestStopAndExit)
+        bool registerTrayIcon = true,
+        IRecorderDiagnostics? diagnostics = null)
     {
         _application = application;
         _window = window;
         _viewModel = viewModel;
+        _commands = commands;
         _isExiting = isExiting;
 
         _icons = Enum.GetValues<StatusKind>().ToDictionary(
@@ -40,42 +47,99 @@ internal sealed class TrayController : IDisposable
                 return TrayIconGenerator.CreateStatusIcon(color, glyph);
             });
 
-        _statusItem = new NativeMenuItem(viewModel.TrayMenuStatusText) { IsEnabled = false };
-        _toggleItem = new NativeMenuItem(window.VisibilityToggleLabel);
-        _toggleItem.Click += (_, _) => ToggleWindow();
-        _stopItem = new NativeMenuItem(viewModel.StopButtonText);
-        _stopItem.Click += (_, _) => requestStopAndExit();
-
-        var menu = new NativeMenu
+        if (registerTrayIcon)
         {
-            _statusItem,
-            new NativeMenuItemSeparator(),
-            _toggleItem,
-            new NativeMenuItemSeparator(),
-            _stopItem
-        };
+            IsTrayRegistered = TryRegisterTrayIcon(application, window, viewModel, diagnostics ?? NullRecorderDiagnostics.Instance);
+        }
 
-        _trayIcon = new TrayIcon
-        {
-            Icon = _icons[viewModel.StatusKind],
-            ToolTipText = viewModel.TrayTooltip,
-            Menu = menu,
-            IsVisible = true
-        };
-        _trayIcon.Clicked += (_, _) => ToggleWindow();
-        TrayIcon.SetIcons(application, [_trayIcon]);
-
+        // Always attach window/taskbar status icon and ViewModel sync even if system tray registration failed.
         _window.Icon = _icons[viewModel.StatusKind];
         _viewModel.PropertyChanged += OnViewModelPropertyChanged;
         _window.PropertyChanged += OnWindowPropertyChanged;
+        _window.ConfirmationDialogStateChanged += OnConfirmationDialogStateChanged;
     }
 
-    public void RefreshToggleLabel() => _toggleItem.Header = _window.VisibilityToggleLabel;
+    private bool TryRegisterTrayIcon(
+        Application application,
+        MainWindow window,
+        MainWindowViewModel viewModel,
+        IRecorderDiagnostics diagnostics)
+    {
+        TrayIcon? icon = null;
+        try
+        {
+            _statusItem = new NativeMenuItem(viewModel.TrayMenuStatusText) { IsEnabled = false };
+            _toggleItem = new NativeMenuItem(window.VisibilityToggleLabel) { IsEnabled = !_isExiting() };
+            _toggleItem.Click += (_, _) => ToggleWindow();
+
+            _recordActionItem = new NativeMenuItem(viewModel.TrayRecordActionText ?? "Start Recording");
+            _recordActionItem.Click += (_, _) => DispatchRecordAction();
+            RefreshRecordActionItem();
+
+            _stopItem = new NativeMenuItem(viewModel.StopButtonText) { IsEnabled = viewModel.IsStopEnabled };
+            _stopItem.Click += (_, _) => AsyncCleanup.ObserveFault(_commands.RequestExitAsync(requireConfirmation: true));
+
+            var menu = new NativeMenu
+            {
+                _statusItem,
+                new NativeMenuItemSeparator(),
+                _toggleItem,
+                _recordActionItem,
+                new NativeMenuItemSeparator(),
+                _stopItem
+            };
+
+            icon = new TrayIcon
+            {
+                Icon = _icons[viewModel.StatusKind],
+                ToolTipText = viewModel.TrayTooltip,
+                Menu = menu,
+                IsVisible = true
+            };
+            icon.Clicked += (_, _) => ToggleWindow();
+            TrayIcon.SetIcons(application, [icon]);
+            _trayIcon = icon;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            diagnostics.Warn($"System tray icon registration failed ({ex.GetType().Name}); falling back to minimize.");
+            if (icon is not null)
+            {
+                try
+                {
+                    icon.IsVisible = false;
+                    icon.Dispose();
+                }
+                catch
+                {
+                    // Ignore partial tray cleanup failure.
+                }
+            }
+
+            _trayIcon = null;
+            _statusItem = null;
+            _toggleItem = null;
+            _recordActionItem = null;
+            _stopItem = null;
+            return false;
+        }
+    }
+
+    public void RefreshToggleLabel()
+    {
+        if (_toggleItem is not null)
+        {
+            _toggleItem.Header = _window.VisibilityToggleLabel;
+            _toggleItem.IsEnabled = !_isExiting();
+        }
+    }
 
     public void Dispose()
     {
         _viewModel.PropertyChanged -= OnViewModelPropertyChanged;
         _window.PropertyChanged -= OnWindowPropertyChanged;
+        _window.ConfirmationDialogStateChanged -= OnConfirmationDialogStateChanged;
 
         if (_trayIcon is null)
         {
@@ -107,30 +171,131 @@ internal sealed class TrayController : IDisposable
         RefreshToggleLabel();
     }
 
-    private void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
+    private void DispatchRecordAction()
     {
-        // Refresh on any change (cheap) rather than a hand-kept property list that can silently go stale;
-        // only the once-per-second elapsed timer is skipped.
-        if (_trayIcon is null || e.PropertyName == nameof(MainWindowViewModel.ElapsedText))
+        if (_isExiting() || _window.HasActiveConfirmationDialog)
         {
             return;
         }
 
-        WindowIcon icon = _icons[_viewModel.StatusKind];
-        _trayIcon.Icon = icon;
-        _trayIcon.ToolTipText = _viewModel.TrayTooltip;
-        _statusItem.Header = _viewModel.TrayMenuStatusText;
-        _stopItem.Header = _viewModel.StopButtonText;
-        _stopItem.IsEnabled = _viewModel.IsStopEnabled;
-        _window.Icon = icon;
-        RefreshToggleLabel();
+        Task action = _viewModel.TrayRecordAction switch
+        {
+            TrayRecordAction.Start => _commands.RequestStartAsync(),
+            TrayRecordAction.Pause => _commands.RequestPauseAsync(),
+            TrayRecordAction.Resume => _commands.RequestResumeAsync(),
+            _ => Task.CompletedTask
+        };
+        AsyncCleanup.ObserveFault(action);
+    }
+
+    private void RefreshRecordActionItem()
+    {
+        if (_recordActionItem is null)
+        {
+            return;
+        }
+
+        string? label = _viewModel.TrayRecordActionText;
+        bool visible = !string.IsNullOrEmpty(label);
+        _recordActionItem.IsVisible = visible;
+        _recordActionItem.IsEnabled = visible && !_isExiting() && !_window.HasActiveConfirmationDialog;
+        if (visible)
+        {
+            _recordActionItem.Header = label;
+        }
+    }
+
+    private void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        try
+        {
+            switch (e.PropertyName)
+            {
+                case nameof(MainWindowViewModel.StatusKind):
+                {
+                    WindowIcon icon = _icons[_viewModel.StatusKind];
+                    _window.Icon = icon;
+                    if (_trayIcon is not null)
+                    {
+                        _trayIcon.Icon = icon;
+                    }
+                    break;
+                }
+
+                case nameof(MainWindowViewModel.TrayTooltip):
+                    if (_trayIcon is not null)
+                    {
+                        _trayIcon.ToolTipText = _viewModel.TrayTooltip;
+                    }
+                    break;
+
+                case nameof(MainWindowViewModel.TrayMenuStatusText):
+                    if (_statusItem is not null)
+                    {
+                        _statusItem.Header = _viewModel.TrayMenuStatusText;
+                    }
+                    break;
+
+                case nameof(MainWindowViewModel.TrayRecordActionText):
+                case nameof(MainWindowViewModel.TrayRecordAction):
+                    RefreshRecordActionItem();
+                    break;
+
+                case nameof(MainWindowViewModel.StopButtonText):
+                    if (_stopItem is not null)
+                    {
+                        _stopItem.Header = _viewModel.StopButtonText;
+                    }
+                    break;
+
+                case nameof(MainWindowViewModel.IsStopEnabled):
+                    if (_stopItem is not null)
+                    {
+                        _stopItem.IsEnabled = _viewModel.IsStopEnabled;
+                    }
+                    RefreshToggleLabel();
+                    RefreshRecordActionItem();
+                    break;
+
+                case nameof(MainWindowViewModel.State):
+                case nameof(MainWindowViewModel.IsHideEnabled):
+                case nameof(MainWindowViewModel.IsHideVisible):
+                    RefreshToggleLabel();
+                    RefreshRecordActionItem();
+                    break;
+            }
+        }
+        catch
+        {
+            // Tray / icon update failures must never interrupt an active recording.
+        }
+    }
+
+    private void OnConfirmationDialogStateChanged()
+    {
+        try
+        {
+            RefreshToggleLabel();
+            RefreshRecordActionItem();
+        }
+        catch
+        {
+            // Ignore tray label update errors.
+        }
     }
 
     private void OnWindowPropertyChanged(object? sender, AvaloniaPropertyChangedEventArgs e)
     {
         if (e.Property == Visual.IsVisibleProperty || e.Property == Window.WindowStateProperty)
         {
-            RefreshToggleLabel();
+            try
+            {
+                RefreshToggleLabel();
+            }
+            catch
+            {
+                // Ignore tray label update errors.
+            }
         }
     }
 }

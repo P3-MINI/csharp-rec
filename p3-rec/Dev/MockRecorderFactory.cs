@@ -1,8 +1,5 @@
 #if DEBUG
-using System.Net;
 using System.Runtime.InteropServices;
-using System.Text;
-using System.Text.Json;
 using System.Threading.Channels;
 
 namespace p3_rec;
@@ -36,8 +33,7 @@ internal static class MockRecorderFactory
             RestartDelay = TimeSpan.FromSeconds(1)
         };
 
-        var mockHandler = new LocalMockSmsHttpHandler(env.Hostname, scenario);
-        var apiClient = HttpSmsApiClient.Create(options, mockHandler, disposeHandler: true);
+        var apiClient = new LocalMockSmsApiClient(env.Hostname, scenario);
         var storage = new InMemoryRecordingStorage();
         var ffmpegRunner = new SimulatedFFmpegRunner(scenario);
 
@@ -48,8 +44,7 @@ internal static class MockRecorderFactory
             env,
             options,
             TimeProvider.System,
-            diagnostics ?? NullRecorderDiagnostics.Instance,
-            ownsApiClient: true);
+            diagnostics ?? NullRecorderDiagnostics.Instance);
     }
 
     private sealed class MockHostEnvironment(IHostEnvironment inner) : IHostEnvironment
@@ -75,13 +70,13 @@ internal static class MockRecorderFactory
         }
     }
 
-    private sealed class LocalMockSmsHttpHandler(string hostname, MockScenarioOptions scenario) : HttpMessageHandler
+    private sealed class LocalMockSmsApiClient(string hostname, MockScenarioOptions scenario) : ISmsApiClient
     {
         private int _calls;
 
-        protected override async Task<HttpResponseMessage> SendAsync(
-            HttpRequestMessage request,
-            CancellationToken cancellationToken)
+        public async Task<SmsCreateRecordingResponse> CreateRecordingAsync(
+            string username,
+            CancellationToken cancellationToken = default)
         {
             int n = Interlocked.Increment(ref _calls);
             if (n == 1 && scenario.InitialDelay > TimeSpan.Zero)
@@ -91,22 +86,12 @@ internal static class MockRecorderFactory
 
             if (scenario.SimulateError)
             {
-                var errPayload = new SmsCreateRecordingResponse(
-                    Ip: "127.0.0.1",
-                    Hostname: null,
-                    Filename: null,
-                    Path: null,
-                    Error: "Simulated server error (--mock-error).");
-                string errJson = JsonSerializer.Serialize(errPayload, RecordingJsonContext.Default.SmsCreateRecordingResponse);
-                return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
-                {
-                    Content = new StringContent(errJson, Encoding.UTF8, "application/json")
-                };
+                throw new SmsApiException(SmsApiFailureKind.ServerError, "Simulated server error (--mock-error).");
             }
 
             string safeHost = string.IsNullOrWhiteSpace(hostname) ? "mock-host" : hostname;
             string filename = $"mock-session-{n}.ts";
-            var payload = new SmsCreateRecordingResponse(
+            return new SmsCreateRecordingResponse(
                 Ip: "127.0.0.1",
                 Hostname: $"{safeHost} (mock)",
                 Filename: filename,
@@ -114,12 +99,6 @@ internal static class MockRecorderFactory
                     Windows: $@"\\mock\teachers\{filename}",
                     Linux: $"/mock/samba/{filename}"),
                 Error: null);
-
-            string json = JsonSerializer.Serialize(payload, RecordingJsonContext.Default.SmsCreateRecordingResponse);
-            return new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StringContent(json, Encoding.UTF8, "application/json")
-            };
         }
     }
 

@@ -4,12 +4,21 @@ namespace p3_rec;
 
 public enum RecorderState
 {
+    Ready,
     Initializing,
     Recording,
     Restarting,
+    Pausing,
+    Paused,
     Stopping,
     Stopped,
     Error
+}
+
+internal static class RecorderStateExtensions
+{
+    public static bool IsActive(this RecorderState state) =>
+        state is RecorderState.Initializing or RecorderState.Recording or RecorderState.Restarting;
 }
 
 public sealed record RecorderStateSnapshot(
@@ -40,6 +49,8 @@ public interface IRecorderStatus
 public interface IRecorderControl : IAsyncDisposable
 {
     Task StartAsync(CancellationToken cancellationToken = default);
+    Task PauseAsync();
+    Task ResumeAsync(CancellationToken cancellationToken = default);
     Task StopAsync();
 
     /// <summary>
@@ -57,6 +68,25 @@ public interface IHostEnvironment
     string Hostname { get; }
     OSPlatform Platform { get; }
     string? GetEnvironmentVariable(string name);
+}
+
+internal static class HostEnvironmentExtensions
+{
+    public static bool IsWaylandSession(this IHostEnvironment environment)
+    {
+        if (environment.Platform != OSPlatform.Linux)
+        {
+            return false;
+        }
+
+        string? sessionType = environment.GetEnvironmentVariable("XDG_SESSION_TYPE");
+        if (string.Equals(sessionType, "wayland", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return !string.IsNullOrWhiteSpace(environment.GetEnvironmentVariable("WAYLAND_DISPLAY"));
+    }
 }
 
 public interface ISmsApiClient

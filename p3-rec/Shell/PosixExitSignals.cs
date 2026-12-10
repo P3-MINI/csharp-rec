@@ -22,16 +22,24 @@ internal sealed class PosixExitSignals : IDisposable
             return;
         }
 
-        foreach (PosixSignal signal in (PosixSignal[])[PosixSignal.SIGTERM, PosixSignal.SIGHUP, PosixSignal.SIGINT])
+        try
         {
-            _registrations.Add(PosixSignalRegistration.Create(signal, ctx =>
+            foreach (PosixSignal signal in (PosixSignal[])[PosixSignal.SIGTERM, PosixSignal.SIGHUP, PosixSignal.SIGINT])
             {
-                ctx.Cancel = true;
-                if (!isAlreadyExiting())
+                _registrations.Add(PosixSignalRegistration.Create(signal, ctx =>
                 {
-                    requestExit();
-                }
-            }));
+                    ctx.Cancel = true;
+                    if (!isAlreadyExiting())
+                    {
+                        requestExit();
+                    }
+                }));
+            }
+        }
+        catch
+        {
+            Dispose();
+            throw;
         }
     }
 

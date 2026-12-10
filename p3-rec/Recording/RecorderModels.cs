@@ -16,7 +16,7 @@ public sealed record RecorderOptions
     public TimeSpan KillTimeout { get; init; } = TimeSpan.FromSeconds(2);
     public TimeSpan CopyDrainTimeout { get; init; } = TimeSpan.FromSeconds(2);
     // When ffmpeg ends normally (graceful 'q' or its own exit) its pipe still holds the segment's last seconds;
-    // allow longer than the kill-path drain to land them on a slow share. Must fit the 10 s app-exit budget.
+    // allow longer than the kill-path drain to land them on a slow share. Must fit the 12 s app-exit budget.
     public TimeSpan ExitDrainTimeout { get; init; } = TimeSpan.FromSeconds(5);
     // Open the share file write-through so "written" means "reached the server", not "sat in the local SMB cache".
     // Without it a dead server can keep accepting writes into memory while the UI shows Recording.

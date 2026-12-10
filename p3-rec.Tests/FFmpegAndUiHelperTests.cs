@@ -79,21 +79,21 @@ public sealed class FFmpegAndUiHelperTests
     [Fact]
     public void ResolveExecutablePath_LinuxPrefersTrustedSystemPathBeforeBundled()
     {
-        string system = FFmpegProcessRunner.ResolveExecutablePath(
+        string system = FFmpegExecutableResolver.Resolve(
             OSPlatform.Linux,
             configuredPath: null,
             fileExists: p => p is "/usr/bin/ffmpeg" or "/app/ffmpeg",
             baseDirectory: "/app");
         Assert.Equal("/usr/bin/ffmpeg", system);
 
-        string bundled = FFmpegProcessRunner.ResolveExecutablePath(
+        string bundled = FFmpegExecutableResolver.Resolve(
             OSPlatform.Linux,
             configuredPath: null,
             fileExists: p => p == "/app/ffmpeg",
             baseDirectory: "/app");
         Assert.Equal("/app/ffmpeg", bundled);
 
-        Assert.Throws<FFmpegNotFoundException>(() => FFmpegProcessRunner.ResolveExecutablePath(
+        Assert.Throws<FFmpegNotFoundException>(() => FFmpegExecutableResolver.Resolve(
             OSPlatform.Linux,
             configuredPath: null,
             fileExists: _ => false,
@@ -101,32 +101,90 @@ public sealed class FFmpegAndUiHelperTests
     }
 
     [Fact]
-    public void ResolveExecutablePath_WindowsHandlesQuotedMachinePathAndRejectsUserCreatableOrUncPaths()
+    public void ResolveExecutablePath_WindowsHandlesQuotedMachinePathAndRejectsUntrustedPaths()
     {
-        // C:\ffmpeg\bin\ffmpeg.exe must NOT hijack machine PATH.
-        const string machineExpected = @"C:\Tools\ffmpeg\bin\ffmpeg.exe";
-        string resolved = FFmpegProcessRunner.ResolveExecutablePath(
+        // Only admin-protected OS roots (Program Files / Program Files (x86) / System32) are allowed in Machine PATH.
+        const string machineExpected = @"C:\Program Files\Tools\ffmpeg\bin\ffmpeg.exe";
+        string resolved = FFmpegExecutableResolver.Resolve(
             OSPlatform.Windows,
             configuredPath: null,
             fileExists: p =>
                 string.Equals(p, @"C:\ffmpeg\bin\ffmpeg.exe", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(p, @"\\evil\share\ffmpeg.exe", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(p, @"X:\system32\ffmpeg.exe", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(p, @"C:\lab\system32\ffmpeg.exe", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(p, machineExpected, StringComparison.OrdinalIgnoreCase),
             baseDirectory: @"C:\App",
-            machinePathEnv: @".;relative\dir;\\evil\share;""C:\Tools\ffmpeg\bin""");
+            machinePathEnv: @".;relative\dir;\\evil\share;X:\system32;C:\lab\system32;""%ProgramFiles%\Tools\ffmpeg\bin""");
 
         Assert.Equal(machineExpected, resolved);
+    }
+
+    [Fact]
+    public void ResolveExecutablePath_WindowsPrefersProgramFilesBeforeBundledAndEnforcesAllowlist()
+    {
+        string preferred = FFmpegExecutableResolver.Resolve(
+            OSPlatform.Windows,
+            configuredPath: null,
+            fileExists: p =>
+                string.Equals(p, @"C:\Program Files\ffmpeg\bin\ffmpeg.exe", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(p, @"\\nonus\teachers\p3-rec\ffmpeg.exe", StringComparison.OrdinalIgnoreCase),
+            baseDirectory: @"\\nonus\teachers\p3-rec");
+        Assert.Equal(@"C:\Program Files\ffmpeg\bin\ffmpeg.exe", preferred);
+
+        // Strict allowlist blocks subst drives, arbitrary C:\ dirs, env-var tricks, traversal, and user-writable dirs.
+        Assert.False(FFmpegExecutableResolver.IsSafeWindowsMachinePathEntry(@"%SystemRoot%\System32"));
+        Assert.False(FFmpegExecutableResolver.IsSafeWindowsMachinePathEntry(@"C:\Program Files\..\Users\evil"));
+        Assert.False(FFmpegExecutableResolver.IsSafeWindowsMachinePathEntry(@"C:\Users\student\bin"));
+        Assert.False(FFmpegExecutableResolver.IsSafeWindowsMachinePathEntry(@"C:\ProgramData\chocolatey\bin"));
+        Assert.False(FFmpegExecutableResolver.IsSafeWindowsMachinePathEntry(@"C:\ffmpeg\bin"));
+        Assert.False(FFmpegExecutableResolver.IsSafeWindowsMachinePathEntry(@"X:\system32"));
+        Assert.False(FFmpegExecutableResolver.IsSafeWindowsMachinePathEntry(@"C:\Tools\ffmpeg\bin"));
+        Assert.True(FFmpegExecutableResolver.IsSafeWindowsMachinePathEntry(@"C:\Program Files\ffmpeg\bin"));
+        Assert.True(FFmpegExecutableResolver.IsSafeWindowsMachinePathEntry(@"C:\Windows\System32"));
+    }
+
+    [Fact]
+    public void ResolveExecutablePath_WindowsNamedRoots_SupportsNonCDriveAndPartialRoots()
+    {
+        var nonCRoots = new TrustedWindowsRoots(
+            ProgramFiles: @"D:\Program Files\",
+            ProgramFilesX86: @"D:\Program Files (x86)\",
+            System32: @"D:\Windows\System32\",
+            WindowsDir: @"D:\Windows");
+
+        string nonC = FFmpegExecutableResolver.Resolve(
+            OSPlatform.Windows,
+            configuredPath: null,
+            fileExists: p => string.Equals(p, @"D:\Program Files\ffmpeg\bin\ffmpeg.exe", StringComparison.OrdinalIgnoreCase),
+            baseDirectory: @"D:\App",
+            trustedWindowsRoots: nonCRoots);
+        Assert.Equal(@"D:\Program Files\ffmpeg\bin\ffmpeg.exe", nonC);
+
+        // Partial roots (ProgramFiles null, only System32 allowed) must not alias %ProgramFiles% to System32.
+        var system32Only = new TrustedWindowsRoots(
+            ProgramFiles: null,
+            ProgramFilesX86: null,
+            System32: @"C:\Windows\System32\",
+            WindowsDir: @"C:\Windows");
+        Assert.Throws<FFmpegNotFoundException>(() => FFmpegExecutableResolver.Resolve(
+            OSPlatform.Windows,
+            configuredPath: null,
+            fileExists: p => string.Equals(p, @"C:\Windows\System32\Tools\ffmpeg.exe", StringComparison.OrdinalIgnoreCase),
+            baseDirectory: @"C:\App",
+            machinePathEnv: @"%ProgramFiles%\Tools",
+            trustedWindowsRoots: system32Only));
     }
 
     [Fact]
     public void FormatRecentErrors_ReturnsLastFiveLinesAndTruncatesLongLines()
     {
         string longLine = new('x', 700);
-        string truncated = FFmpegProcessRunner.TruncateErrorLine(longLine);
+        string truncated = SystemFFmpegProcess.TruncateErrorLine(longLine);
         Assert.Equal(515, truncated.Length);
         Assert.EndsWith("...", truncated, StringComparison.Ordinal);
 
-        string? combined = FFmpegProcessRunner.FormatRecentErrors(["l1", "l2", "l3", "l4", "l5", "l6", "l7"]);
+        string? combined = SystemFFmpegProcess.FormatRecentErrors(["l1", "l2", "l3", "l4", "l5", "l6", "l7"]);
         Assert.NotNull(combined);
         Assert.DoesNotContain("l1", combined, StringComparison.Ordinal);
         Assert.DoesNotContain("l2", combined, StringComparison.Ordinal);

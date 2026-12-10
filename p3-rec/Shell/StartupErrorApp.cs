@@ -19,7 +19,7 @@ internal sealed class StartupErrorApp(string title, string message) : Applicatio
     {
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {
-            var ok = new Button { Content = "OK", HorizontalAlignment = HorizontalAlignment.Right, IsDefault = true };
+            var ok = new Button { Content = "OK", HorizontalAlignment = HorizontalAlignment.Right, IsDefault = true, IsCancel = true };
             var window = new Window
             {
                 Title = title,
@@ -34,12 +34,13 @@ internal sealed class StartupErrorApp(string title, string message) : Applicatio
                     Children =
                     {
                         new TextBlock { Text = title, FontSize = 16, FontWeight = FontWeight.SemiBold, TextWrapping = TextWrapping.Wrap },
-                        new TextBlock { Text = message, TextWrapping = TextWrapping.Wrap },
+                        new SelectableTextBlock { Text = message, TextWrapping = TextWrapping.Wrap },
                         ok
                     }
                 }
             };
             ok.Click += (_, _) => window.Close();
+            window.Opened += (_, _) => ok.Focus();
             desktop.MainWindow = window;
         }
 

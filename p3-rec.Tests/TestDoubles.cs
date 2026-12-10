@@ -96,6 +96,7 @@ internal sealed class NonClosingMemoryStream : MemoryStream
 {
     private readonly Lock _signalLock = new();
     private int _targetBytes = int.MaxValue;
+    private int _targetFlushes = int.MaxValue;
     private TaskCompletionSource _bytesWrittenTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private TaskCompletionSource _flushedTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -130,6 +131,7 @@ internal sealed class NonClosingMemoryStream : MemoryStream
                 return Task.CompletedTask;
             }
 
+            _targetFlushes = minFlushes;
             _flushedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             waitTask = _flushedTcs.Task;
         }
@@ -154,7 +156,10 @@ internal sealed class NonClosingMemoryStream : MemoryStream
         lock (_signalLock)
         {
             FlushCount++;
-            _flushedTcs.TrySetResult();
+            if (FlushCount >= _targetFlushes)
+            {
+                _flushedTcs.TrySetResult();
+            }
         }
         return base.FlushAsync(cancellationToken);
     }
@@ -275,6 +280,8 @@ internal sealed class FakeFFmpegProcess : IFFmpegProcess
     public event EventHandler? Exited;
 
     public void EmitStdout(byte[] bytes) => _stdout.Writer.TryWrite(bytes);
+
+    public void CompleteStdoutWithoutExit() => _stdout.Writer.TryComplete();
 
     public void CompleteWithExit(int exitCode, string? lastError = null)
     {
@@ -549,4 +556,10 @@ internal sealed class ManualTimeProvider : TimeProvider
 internal sealed class ImmediateUiDispatcher : IUiDispatcher
 {
     public void Post(Action action) => action();
+
+    public Task InvokeAsync(Action action)
+    {
+        action();
+        return Task.CompletedTask;
+    }
 }

@@ -9,7 +9,9 @@ namespace p3_rec;
 
 internal enum TrayIconGlyph
 {
+    ReadyPlay,
     RecordingDot,
+    PausedBars,
     BusyDots,
     ErrorExclamation,
     StoppedSquare
@@ -104,7 +106,13 @@ internal static class TrayIconGenerator
 
     private static double ComputeGlyphCoverage(double dx, double dy, TrayIconGlyph glyph) => glyph switch
     {
+        TrayIconGlyph.ReadyPlay => SmoothCoverage(PlayTriangleSdf(dx, dy)),
+
         TrayIconGlyph.RecordingDot => SmoothCoverage(CircleSdf(dx, dy, 3.2)),
+
+        TrayIconGlyph.PausedBars => Math.Max(
+            SmoothCoverage(BoxSdf(dx + 2.7, dy, 1.4, 4.2)),
+            SmoothCoverage(BoxSdf(dx - 2.7, dy, 1.4, 4.2))),
 
         TrayIconGlyph.BusyDots => Math.Max(
             Math.Max(
@@ -120,6 +128,15 @@ internal static class TrayIconGenerator
 
         _ => 0.0
     };
+
+    // Right-pointing equilateral-ish play triangle centered slightly right for optical balance.
+    private static double PlayTriangleSdf(double dx, double dy)
+    {
+        double leftEdge = -3.2 - dx;
+        double topSlope = (dy + 0.56 * dx - 2.65) / 1.146;
+        double bottomSlope = (-dy + 0.56 * dx - 2.65) / 1.146;
+        return Math.Max(leftEdge, Math.Max(topSlope, bottomSlope));
+    }
 
     private static double CircleSdf(double dx, double dy, double radius)
         => Math.Sqrt(dx * dx + dy * dy) - radius;

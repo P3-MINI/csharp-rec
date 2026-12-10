@@ -1,4 +1,6 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 
 namespace p3_rec;
@@ -12,26 +14,45 @@ public sealed class DesktopShortcutInstaller
 {
     internal const string WindowsResourceName = "p3_rec.Shortcuts.fairplay.bat";
     internal const string LinuxResourceName = "p3_rec.Shortcuts.fairplay.desktop";
+    private const string GioExecutable = "/usr/bin/gio";
+    private static readonly TimeSpan GioTimeout = TimeSpan.FromSeconds(2);
+    private static readonly UnixFileMode ExecutableDesktopFileMode =
+        UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
 
     private readonly OSPlatform _platform;
     private readonly string? _desktopDirectory;
     private readonly IRecorderDiagnostics _diagnostics;
+    private readonly Action<string, byte[]>? _markLinuxDesktopFileTrusted;
 
     public DesktopShortcutInstaller(
         OSPlatform platform,
         string? desktopDirectory,
         IRecorderDiagnostics? diagnostics = null)
+        : this(platform, desktopDirectory, diagnostics, markLinuxDesktopFileTrusted: null)
+    {
+    }
+
+    internal DesktopShortcutInstaller(
+        OSPlatform platform,
+        string? desktopDirectory,
+        IRecorderDiagnostics? diagnostics,
+        Action<string, byte[]>? markLinuxDesktopFileTrusted)
     {
         // No fallback to the real Desktop here: only CreateDefault resolves it, so tests can never write there.
         _platform = platform;
         _desktopDirectory = desktopDirectory;
         _diagnostics = diagnostics ?? NullRecorderDiagnostics.Instance;
+        _markLinuxDesktopFileTrusted = markLinuxDesktopFileTrusted;
     }
 
     public static DesktopShortcutInstaller CreateDefault(IHostEnvironment environment, IRecorderDiagnostics? diagnostics = null)
     {
         ArgumentNullException.ThrowIfNull(environment);
-        return new DesktopShortcutInstaller(environment.Platform, ResolveDesktopDirectory(), diagnostics);
+        return new DesktopShortcutInstaller(
+            environment.Platform,
+            ResolveDesktopDirectory(),
+            diagnostics,
+            TryMarkLinuxDesktopFileTrusted);
     }
 
     public bool EnsureInstalled()
@@ -47,15 +68,20 @@ public sealed class DesktopShortcutInstaller
             return false;
         }
 
+        string? createdTargetPath = null;
         try
         {
-            if (new DirectoryInfo(_desktopDirectory).LinkTarget is not null)
+            // Trim trailing separators so lstat inspects the desktop directory entry itself.
+            string normalizedDesktopDir = _desktopDirectory.TrimEnd('/', '\\');
+            if (string.IsNullOrEmpty(normalizedDesktopDir) ||
+                !Path.IsPathFullyQualified(normalizedDesktopDir) ||
+                new DirectoryInfo(normalizedDesktopDir).LinkTarget is not null)
             {
-                _diagnostics.Warn("Desktop directory is a symlink; skipping shortcut installation.");
+                _diagnostics.Warn("Desktop directory is invalid or a symlink; skipping shortcut installation.");
                 return false;
             }
 
-            string targetPath = Path.Combine(_desktopDirectory, fileName);
+            string targetPath = Path.Combine(normalizedDesktopDir, fileName);
 
             // Fast-path check before reading resource (FileMode.CreateNew below enforces atomicity).
             if (File.Exists(targetPath) || Directory.Exists(targetPath) || new FileInfo(targetPath).LinkTarget is not null)
@@ -82,14 +108,44 @@ public sealed class DesktopShortcutInstaller
 
             if (makeExecutable && !OperatingSystem.IsWindows())
             {
-                options.UnixCreateMode =
-                    UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+                options.UnixCreateMode = ExecutableDesktopFileMode;
             }
 
             using (var stream = new FileStream(targetPath, options))
             {
+                createdTargetPath = targetPath;
                 stream.Write(bytes, 0, bytes.Length);
                 stream.Flush();
+
+                if (makeExecutable && !OperatingSystem.IsWindows())
+                {
+                    // Apply executable bit on the open fd (fchmod) so restrictive umasks never strip it.
+                    try
+                    {
+                        File.SetUnixFileMode(stream.SafeFileHandle, ExecutableDesktopFileMode);
+                    }
+                    catch (Exception ex)
+                    {
+                        _diagnostics.Warn($"Could not set executable mode on desktop shortcut ({ex.GetType().Name}).");
+                    }
+                }
+            }
+
+            // Write and flush succeeded; never delete the shortcut if post-install desktop metadata fails.
+            createdTargetPath = null;
+
+            if (makeExecutable && !OperatingSystem.IsWindows() && _markLinuxDesktopFileTrusted is not null)
+            {
+                _markLinuxDesktopFileTrusted(targetPath, bytes);
+                // Touch mtime after gio writes GVfs metadata so GNOME DING / XFCE re-reads trust immediately.
+                try
+                {
+                    File.SetLastWriteTimeUtc(targetPath, DateTime.UtcNow);
+                }
+                catch
+                {
+                    // Best effort only.
+                }
             }
 
             _diagnostics.Info($"Installed desktop shortcut ({fileName}).");
@@ -97,11 +153,13 @@ public sealed class DesktopShortcutInstaller
         }
         catch (IOException)
         {
-            // File already created concurrently or desktop unavailable; do not block app startup.
+            // If we created a partial/0-byte file before Write/Flush failed, remove it so the next launch can retry.
+            TryDeletePartialFile(createdTargetPath);
             return false;
         }
         catch (Exception ex)
         {
+            TryDeletePartialFile(createdTargetPath);
             _diagnostics.Warn($"Could not install desktop shortcut ({ex.GetType().Name}).");
             return false;
         }
@@ -117,6 +175,75 @@ public sealed class DesktopShortcutInstaller
 
         using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
         return reader.ReadToEnd();
+    }
+
+    private static void TryMarkLinuxDesktopFileTrusted(string desktopFilePath, byte[] fileBytes)
+    {
+        if (OperatingSystem.IsWindows() || !File.Exists(GioExecutable))
+        {
+            return;
+        }
+
+        // GNOME Desktop Icons (Ubuntu DING) require metadata::trusted=true; XFCE 4.16+ checks metadata::xfce-exe-checksum.
+        RunGioMetadataSet(desktopFilePath, "metadata::trusted", "true");
+        string sha256Hex = Convert.ToHexString(SHA256.HashData(fileBytes)).ToLowerInvariant();
+        RunGioMetadataSet(desktopFilePath, "metadata::xfce-exe-checksum", sha256Hex);
+    }
+
+    private static void RunGioMetadataSet(string targetPath, string attribute, string value)
+    {
+        try
+        {
+            var startInfo = new ProcessStartInfo
+            {
+                FileName = GioExecutable,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            startInfo.ArgumentList.Add("set");
+            startInfo.ArgumentList.Add("-t");
+            startInfo.ArgumentList.Add("string");
+            startInfo.ArgumentList.Add("--");
+            startInfo.ArgumentList.Add(targetPath);
+            startInfo.ArgumentList.Add(attribute);
+            startInfo.ArgumentList.Add(value);
+
+            using Process? process = Process.Start(startInfo);
+            if (process is not null && !process.WaitForExit((int)GioTimeout.TotalMilliseconds))
+            {
+                try
+                {
+                    process.Kill(entireProcessTree: true);
+                }
+                catch
+                {
+                    // Ignore kill errors.
+                }
+            }
+        }
+        catch
+        {
+            // Best effort only: desktop environments without GVfs ignore gio metadata.
+        }
+    }
+
+    private static void TryDeletePartialFile(string? path)
+    {
+        if (string.IsNullOrEmpty(path))
+        {
+            return;
+        }
+
+        try
+        {
+            File.Delete(path);
+        }
+        catch
+        {
+            // Ignore cleanup errors.
+        }
     }
 
     private static (string? ResourceName, string? FileName, bool UseCrlf, bool MakeExecutable) GetShortcutSpec(OSPlatform platform)

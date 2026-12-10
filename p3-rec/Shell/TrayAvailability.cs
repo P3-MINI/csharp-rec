@@ -37,13 +37,31 @@ internal static class TrayAvailability
                LinuxDesktopsWithStatusNotifierHost.Any(name => desktop.Contains(name, StringComparison.OrdinalIgnoreCase));
     }
 
-    /// <summary>Returns whether the StatusNotifierWatcher name is owned, or null when the bus could not be asked.</summary>
+    /// <summary>Returns whether a StatusNotifier host is active, or null when the bus could not be asked.</summary>
     private static bool? ProbeSessionBus()
     {
         try
         {
-            Task<bool> probe = Task.Run(NameHasOwnerAsync);
-            return probe.Wait(ProbeTimeout) ? probe.Result : null;
+            var cts = new CancellationTokenSource(ProbeTimeout);
+            CancellationToken token = cts.Token;
+            Task<bool> probe = Task.Run(() => IsStatusNotifierHostAvailableAsync(token), CancellationToken.None);
+            // Dispose cts only after probe finishes so a timed-out task never hits ObjectDisposedException.
+            AsyncCleanup.ObserveFaultAndDispose(probe, cts);
+            if (!probe.Wait(ProbeTimeout))
+            {
+                try
+                {
+                    cts.Cancel();
+                }
+                catch
+                {
+                    // Ignore if already disposed by completion continuation.
+                }
+
+                return null;
+            }
+
+            return probe.Result;
         }
         catch
         {
@@ -51,18 +69,44 @@ internal static class TrayAvailability
         }
     }
 
-    private static async Task<bool> NameHasOwnerAsync()
+    private static async Task<bool> IsStatusNotifierHostAvailableAsync(CancellationToken cancellationToken)
     {
         string? address = Address.Session;
         if (string.IsNullOrWhiteSpace(address))
         {
-            throw new InvalidOperationException("No D-Bus session bus.");
+            // Avalonia's Linux tray requires a D-Bus session bus; without one, no tray icon can register.
+            return false;
         }
 
         using var connection = new Connection(address);
-        await connection.ConnectAsync().ConfigureAwait(false);
+        // Aborting a hung connect/call on timeout disposes the underlying socket cleanly.
+        using CancellationTokenRegistration cancelRegistration = cancellationToken.Register(
+            static state =>
+            {
+                try
+                {
+                    ((Connection)state!).Dispose();
+                }
+                catch
+                {
+                    // Ignore dispose race.
+                }
+            },
+            connection);
 
-        MessageBuffer message;
+        try
+        {
+            await connection.ConnectAsync().ConfigureAwait(false);
+        }
+        catch when (!cancellationToken.IsCancellationRequested)
+        {
+            // Unreachable session bus means Avalonia's DBusTrayIconImpl cannot connect either.
+            return false;
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+
+        MessageBuffer nameCheck;
         using (MessageWriter writer = connection.GetMessageWriter())
         {
             writer.WriteMethodCallHeader(
@@ -72,12 +116,49 @@ internal static class TrayAvailability
                 member: "NameHasOwner",
                 signature: "s");
             writer.WriteString(StatusNotifierWatcher);
-            message = writer.CreateMessage();
+            nameCheck = writer.CreateMessage();
         }
 
-        return await connection.CallMethodAsync(
-            message,
+        bool watcherOwned = await connection.CallMethodAsync(
+            nameCheck,
             static (Message reply, object? _) => reply.GetBodyReader().ReadBool(),
             null).ConfigureAwait(false);
+
+        if (!watcherOwned)
+        {
+            return false;
+        }
+
+        // Also check IsStatusNotifierHostRegistered when exposed; a watcher without a host cannot display icons.
+        try
+        {
+            MessageBuffer hostProp;
+            using (MessageWriter writer = connection.GetMessageWriter())
+            {
+                writer.WriteMethodCallHeader(
+                    destination: StatusNotifierWatcher,
+                    path: "/StatusNotifierWatcher",
+                    @interface: "org.freedesktop.DBus.Properties",
+                    member: "Get",
+                    signature: "ss");
+                writer.WriteString(StatusNotifierWatcher);
+                writer.WriteString("IsStatusNotifierHostRegistered");
+                hostProp = writer.CreateMessage();
+            }
+
+            return await connection.CallMethodAsync(
+                hostProp,
+                static (Message reply, object? _) =>
+                {
+                    Reader reader = reply.GetBodyReader();
+                    return reader.ReadVariantValue().GetBool();
+                },
+                null).ConfigureAwait(false);
+        }
+        catch when (!cancellationToken.IsCancellationRequested)
+        {
+            // Watcher exists even if the optional property query is unsupported; never treat a timeout as true.
+            return true;
+        }
     }
 }

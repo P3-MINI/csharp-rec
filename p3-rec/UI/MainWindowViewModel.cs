@@ -1,18 +1,20 @@
 using System.ComponentModel;
 using System.Globalization;
 using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
 
 namespace p3_rec;
 
 public sealed class MainWindowViewModel : INotifyPropertyChanged, IDisposable
 {
+    private const string StopAndExitTooltip = "Stop recording and exit FairPlay";
+    private const string ExitTooltip = "Exit FairPlay Recorder";
+
     private readonly IUiDispatcher _dispatcher;
     private readonly IHostEnvironment _environment;
     private readonly TimeProvider _timeProvider;
     private readonly string? _logFilePath;
-    private readonly bool _trayAvailable;
     private readonly bool _isMockMode;
+    private bool _trayAvailable;
 
     private IRecorderStatus _recorder;
     private Action<RecorderStateSnapshot>? _activeHandler;
@@ -24,28 +26,30 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged, IDisposable
     private bool _disposed;
 
     private string _hostname;
+    private string _hideButtonText;
     private string _elapsedText = "—";
-    private string _statusText = "Initializing...";
-    private StatusKind _statusKind = StatusKind.Busy;
+    private string _statusText = "Ready to record";
+    private StatusKind _statusKind = StatusKind.Ready;
     private string _errorMessage = string.Empty;
     private bool _isErrorVisible;
-    private bool _isBusy = true;
+    private bool _isBusy;
     private bool _isCaptureNoticeVisible = true;
-    private bool _isHideVisible = true;
-    private bool _isHideEnabled = true;
+    private bool _isStartVisible = true;
+    private bool _isResumeVisible;
+    private bool _isPauseVisible;
+    private bool _isPauseEnabled;
+    private bool _isHideVisible;
+    private bool _isHideEnabled;
     private bool _isRetryVisible;
     private bool _isStopEnabled = true;
-    private string _stopButtonText = StopAndExitText;
-    private string _stopButtonTooltip = StopAndExitTooltip;
+    private string _stopButtonText = ExitConfirmationCatalog.ExitText;
+    private string _stopButtonTooltip = ExitTooltip;
     private string _hintText;
-    private string _trayTooltip = "FairPlay — Initializing...";
-    private string _trayMenuStatusText = "Status: Initializing...";
-    private bool _isTimerActive = true;
-
-    private const string StopAndExitText = "Stop & Exit";
-    private const string StopAndExitTooltip = "Stop recording and exit FairPlay";
-    private const string ExitText = "Exit";
-    private const string ExitTooltip = "Exit FairPlay Recorder";
+    private string _trayTooltip = "FairPlay — Ready to record";
+    private string _trayMenuStatusText = "Status: Ready";
+    private TrayRecordAction _trayRecordAction = TrayRecordAction.Start;
+    private string? _trayRecordActionText = "Start Recording";
+    private bool _isTimerActive;
 
     public MainWindowViewModel(
         IRecorderStatus recorder,
@@ -73,7 +77,7 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged, IDisposable
         Username = _recorder.Username;
         _hostname = initial.Hostname;
         VersionText = $"v{version ?? AppMetadata.Version}";
-        HideButtonText = _trayAvailable ? "Hide to Tray" : "Minimize";
+        _hideButtonText = _trayAvailable ? "Hide to Tray" : "Minimize";
         _hintText = HideHint;
         WindowTitle = _isMockMode ? "[MOCK — NOT RECORDING] FairPlay Recorder" : "FairPlay Recorder";
 
@@ -88,7 +92,7 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged, IDisposable
     public string WindowTitle { get; }
     public string Username { get; }
     public string VersionText { get; }
-    public string HideButtonText { get; }
+    public string HideButtonText { get => _hideButtonText; private set => SetField(ref _hideButtonText, value); }
     public string CaptureNoticeText => "Screen video only • No audio";
     public string ErrorCalloutText => "Recording is NOT active. Please inform your TA.";
 
@@ -96,45 +100,30 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged, IDisposable
     public bool TrayAvailable => _trayAvailable;
     public bool IsMockMode => _isMockMode;
 
-    /// <summary>What the student must confirm before the app exits from the current state (Error included).</summary>
-    public ExitConfirmationKind ExitConfirmation => _stoppingRequested
-        ? ExitConfirmationKind.None
-        : _lastState switch
-        {
-            RecorderState.Initializing => ExitConfirmationKind.CancelStartup,
-            RecorderState.Recording or RecorderState.Restarting => ExitConfirmationKind.StopRecording,
-            RecorderState.Error => ExitConfirmationKind.ExitWithoutRecording,
-            _ => ExitConfirmationKind.None
-        };
+    /// <summary>What the student must confirm before the app exits from the current state (Error and Paused included).</summary>
+    public ExitConfirmationKind ExitConfirmation =>
+        ExitConfirmationCatalog.GetConfirmationKind(_lastState, _stoppingRequested);
 
     public bool RequiresExitConfirmation => ExitConfirmation != ExitConfirmationKind.None;
 
-    /// <summary>Exam-facing wording of the exit confirmation; null when no confirmation is needed.</summary>
-    public static ExitPrompt? GetExitPrompt(ExitConfirmationKind kind) => kind switch
-    {
-        ExitConfirmationKind.CancelStartup => new(
-            "Cancel Startup?",
-            "Cancel initialization and exit FairPlay?",
-            "FairPlay is still connecting to the recording server.",
-            "Keep Waiting",
-            StopAndExitText),
-        ExitConfirmationKind.StopRecording => new(
-            "Stop Recording?",
-            "Stop recording and exit FairPlay?",
-            "Only stop recording when your lab or exam is finished.",
-            "Keep Recording",
-            StopAndExitText),
-        ExitConfirmationKind.ExitWithoutRecording => new(
-            "Exit FairPlay?",
-            "Exit without an active recording?",
-            "Recording is NOT active. Make sure your TA has seen this error or click Retry instead.",
-            "Stay Open",
-            ExitText),
-        _ => null
-    };
+    public bool CanPause => !_stoppingRequested && _lastState is RecorderState.Recording or RecorderState.Restarting;
 
-    internal static bool IsActive(RecorderState state) =>
-        state is RecorderState.Initializing or RecorderState.Recording or RecorderState.Restarting;
+    /// <summary>Falls back from hide-to-tray to minimize when tray registration fails at runtime.</summary>
+    public void DisableTray()
+    {
+        if (!_trayAvailable)
+        {
+            return;
+        }
+
+        _trayAvailable = false;
+        OnPropertyChanged(nameof(TrayAvailable));
+        HideButtonText = "Minimize";
+        if (!_stoppingRequested && _lastState is RecorderState.Initializing or RecorderState.Recording)
+        {
+            HintText = HideHint;
+        }
+    }
 
     private string HideHint => _trayAvailable ? "Closing hides to tray" : "Closing minimizes window";
 
@@ -146,6 +135,10 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged, IDisposable
     public bool IsErrorVisible { get => _isErrorVisible; private set => SetField(ref _isErrorVisible, value); }
     public bool IsBusy { get => _isBusy; private set => SetField(ref _isBusy, value); }
     public bool IsCaptureNoticeVisible { get => _isCaptureNoticeVisible; private set => SetField(ref _isCaptureNoticeVisible, value); }
+    public bool IsStartVisible { get => _isStartVisible; private set => SetField(ref _isStartVisible, value); }
+    public bool IsResumeVisible { get => _isResumeVisible; private set => SetField(ref _isResumeVisible, value); }
+    public bool IsPauseVisible { get => _isPauseVisible; private set => SetField(ref _isPauseVisible, value); }
+    public bool IsPauseEnabled { get => _isPauseEnabled; private set => SetField(ref _isPauseEnabled, value); }
     public bool IsHideVisible { get => _isHideVisible; private set => SetField(ref _isHideVisible, value); }
     public bool IsHideEnabled { get => _isHideEnabled; private set => SetField(ref _isHideEnabled, value); }
     public bool IsRetryVisible { get => _isRetryVisible; private set => SetField(ref _isRetryVisible, value); }
@@ -155,6 +148,8 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged, IDisposable
     public string HintText { get => _hintText; private set => SetField(ref _hintText, value); }
     public string TrayTooltip { get => _trayTooltip; private set => SetField(ref _trayTooltip, value); }
     public string TrayMenuStatusText { get => _trayMenuStatusText; private set => SetField(ref _trayMenuStatusText, value); }
+    public TrayRecordAction TrayRecordAction { get => _trayRecordAction; private set => SetField(ref _trayRecordAction, value); }
+    public string? TrayRecordActionText { get => _trayRecordActionText; private set => SetField(ref _trayRecordActionText, value); }
     public bool IsTimerActive { get => _isTimerActive; private set => SetField(ref _isTimerActive, value); }
 
     public void ReplaceRecorder(IRecorderStatus newRecorder)
@@ -185,70 +180,38 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged, IDisposable
         ElapsedText = ElapsedTextFor(_lastState, _recorder.Elapsed);
     }
 
-    private static string ElapsedTextFor(RecorderState state, TimeSpan elapsed) =>
-        state == RecorderState.Initializing && elapsed == TimeSpan.Zero ? "—" : FormatElapsed(elapsed);
-
     public void MarkStoppingRequested()
     {
         _stoppingRequested = true;
+        IsStartVisible = false;
+        IsResumeVisible = false;
+        IsPauseEnabled = false;
         IsStopEnabled = false;
         IsHideEnabled = false;
         IsRetryVisible = false;
+        TrayRecordAction = TrayRecordAction.None;
+        TrayRecordActionText = null;
         OnConfirmationChanged();
     }
 
-    public WindowCloseDecision EvaluateClosing(bool allowClose, bool isOsOrAppShutdown)
-    {
-        if (allowClose || isOsOrAppShutdown)
-        {
-            return WindowCloseDecision.AllowClose;
-        }
+    public WindowCloseDecision EvaluateClosing(bool allowClose, bool isOsOrAppShutdown) =>
+        ExitConfirmationCatalog.EvaluateClosing(_lastState, _trayAvailable, allowClose, isOsOrAppShutdown);
 
-        if (IsActive(_lastState))
-        {
-            return _trayAvailable ? WindowCloseDecision.HideToTray : WindowCloseDecision.Minimize;
-        }
-
-        return _lastState switch
-        {
-            RecorderState.Stopping => WindowCloseDecision.Cancel,
-            RecorderState.Stopped => WindowCloseDecision.RequestExit,
-            RecorderState.Error => WindowCloseDecision.ConfirmExitFromError,
-            _ => WindowCloseDecision.AllowClose
-        };
-    }
-
-    public string BuildDiagnosticSummary()
-    {
-        var lines = new List<string>
-        {
-            $"App: FairPlay Recorder {VersionText}{(_isMockMode ? " [MOCK]" : string.Empty)}",
-            $"Time (UTC): {_timeProvider.GetUtcNow().ToString("O", CultureInfo.InvariantCulture)}",
-            $"User: {Username}",
-            $"Host: {Hostname}",
-            $"OS: {RuntimeInformation.OSDescription} ({_environment.Platform})",
-            $"TrayAvailable: {_trayAvailable}"
-        };
-
-        if (_environment.Platform == OSPlatform.Linux)
-        {
-            string session = _environment.GetEnvironmentVariable("XDG_SESSION_TYPE") ?? "(unset)";
-            string desktop = _environment.GetEnvironmentVariable("XDG_CURRENT_DESKTOP") ?? "(unset)";
-            string display = _environment.GetEnvironmentVariable("DISPLAY") ?? "(unset)";
-            string wayland = _environment.GetEnvironmentVariable("WAYLAND_DISPLAY") ?? "(unset)";
-            lines.Add($"Display: XDG_SESSION_TYPE={session}, XDG_CURRENT_DESKTOP={desktop}, DISPLAY={display}, WAYLAND_DISPLAY={wayland}");
-        }
-
-        if (!string.IsNullOrWhiteSpace(_logFilePath))
-        {
-            lines.Add($"LogFile: {_logFilePath}");
-        }
-
-        lines.Add($"State: {_lastState} (restarts: {_totalRestartCount})");
-        lines.Add($"Elapsed: {ElapsedText}");
-        lines.Add($"Error: {(string.IsNullOrWhiteSpace(ErrorMessage) ? "(none)" : ErrorMessage)}");
-        return string.Join(Environment.NewLine, lines);
-    }
+    public string BuildDiagnosticSummary() =>
+        DiagnosticSummaryBuilder.Build(
+            new DiagnosticContext(
+                VersionText,
+                _isMockMode,
+                Username,
+                Hostname,
+                _trayAvailable,
+                _logFilePath,
+                _lastState,
+                _totalRestartCount,
+                ElapsedText,
+                ErrorMessage),
+            _environment,
+            _timeProvider);
 
     public void Dispose()
     {
@@ -260,6 +223,58 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged, IDisposable
         _disposed = true;
         UnsubscribeFromCurrentRecorder();
     }
+
+    public static string FormatElapsed(TimeSpan elapsed)
+    {
+        if (elapsed < TimeSpan.Zero)
+        {
+            elapsed = TimeSpan.Zero;
+        }
+
+        int totalHours = (int)Math.Floor(elapsed.TotalHours);
+        return string.Create(
+            CultureInfo.InvariantCulture,
+            $"{totalHours:D2}:{elapsed.Minutes:D2}:{elapsed.Seconds:D2}");
+    }
+
+    internal void ApplySnapshot(RecorderStateSnapshot snapshot, bool notifyErrorTransition)
+    {
+        // Reject out-of-order snapshots delivered after a newer transition already updated the UI.
+        if (snapshot.Sequence <= _lastAppliedSequence)
+        {
+            return;
+        }
+
+        // Do not let non-shutdown snapshots overwrite UI after exit was requested.
+        if (_stoppingRequested && snapshot.State is not (RecorderState.Stopping or RecorderState.Stopped))
+        {
+            return;
+        }
+
+        _lastAppliedSequence = snapshot.Sequence;
+        RecorderState previousState = _lastState;
+        _lastState = snapshot.State;
+        _totalRestartCount = snapshot.TotalRestartCount;
+        Hostname = snapshot.Hostname;
+        ElapsedText = ElapsedTextFor(snapshot.State, _recorder.Elapsed);
+
+        Apply(StatePresentationMapper.Describe(snapshot, _isMockMode, HideHint));
+
+        OnPropertyChanged(nameof(State));
+        OnConfirmationChanged();
+
+        if (notifyErrorTransition &&
+            snapshot.State == RecorderState.Error &&
+            previousState != RecorderState.Error)
+        {
+            ErrorTransitioned?.Invoke();
+        }
+    }
+
+    private static string ElapsedTextFor(RecorderState state, TimeSpan elapsed) =>
+        state is RecorderState.Ready or RecorderState.Initializing && elapsed == TimeSpan.Zero
+            ? "—"
+            : FormatElapsed(elapsed);
 
     private void SubscribeToCurrentRecorder()
     {
@@ -290,140 +305,6 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged, IDisposable
         }
     }
 
-    internal void ApplySnapshot(RecorderStateSnapshot snapshot, bool notifyErrorTransition)
-    {
-        // Reject out-of-order snapshots delivered after a newer transition already updated the UI.
-        if (snapshot.Sequence <= _lastAppliedSequence)
-        {
-            return;
-        }
-
-        // Do not let an earlier active or late error snapshot overwrite UI after exit was requested.
-        if (_stoppingRequested && (IsActive(snapshot.State) || snapshot.State == RecorderState.Error))
-        {
-            return;
-        }
-
-        _lastAppliedSequence = snapshot.Sequence;
-        RecorderState previousState = _lastState;
-        _lastState = snapshot.State;
-        _totalRestartCount = snapshot.TotalRestartCount;
-        Hostname = snapshot.Hostname;
-        ElapsedText = ElapsedTextFor(snapshot.State, _recorder.Elapsed);
-
-        Apply(DescribeState(snapshot));
-
-        OnPropertyChanged(nameof(State));
-        OnConfirmationChanged();
-
-        if (notifyErrorTransition &&
-            snapshot.State == RecorderState.Error &&
-            previousState != RecorderState.Error)
-        {
-            ErrorTransitioned?.Invoke();
-        }
-    }
-
-    /// <summary>Everything the window and tray show for one recorder state, decided in one place.</summary>
-    private sealed record StatePresentation(
-        StatusKind Kind,
-        string StatusText,
-        string TrayStatus,
-        string TrayMenuStatus,
-        string HintText,
-        string ErrorMessage = "",
-        bool IsBusy = false,
-        bool IsCaptureNoticeVisible = true,
-        bool IsHideVisible = true,
-        bool IsHideEnabled = true,
-        bool IsRetryVisible = false,
-        bool IsStopEnabled = true,
-        bool IsExitOnly = false,
-        string? StopTooltipOverride = null,
-        bool IsTimerActive = true);
-
-    private StatePresentation DescribeState(RecorderStateSnapshot snapshot)
-    {
-        switch (snapshot.State)
-        {
-            case RecorderState.Recording:
-                return new(
-                    StatusKind.Recording,
-                    _isMockMode ? "Recording (mock mode)" : "Recording in progress",
-                    "Recording in progress",
-                    _isMockMode ? "Recording (MOCK)" : "Recording in progress",
-                    HideHint);
-
-            case RecorderState.Restarting:
-            {
-                string attempt = snapshot.IsPlannedRestart
-                    ? "display changed"
-                    : snapshot.MaxRestartAttempts > 0
-                        ? $"attempt {snapshot.ConsecutiveRestartAttempt} of {snapshot.MaxRestartAttempts}"
-                        : $"attempt {snapshot.TotalRestartCount}";
-                return new(
-                    StatusKind.Busy,
-                    $"Restarting recording ({attempt})...",
-                    $"Restarting ({attempt})...",
-                    $"Restarting ({attempt})...",
-                    snapshot.IsPlannedRestart
-                        ? "Screen layout changed — restarting capture..."
-                        : "Temporary interruption — recovering automatically...",
-                    IsBusy: true);
-            }
-
-            case RecorderState.Stopping:
-                return new(
-                    StatusKind.Busy,
-                    "Stopping...",
-                    "Stopping...",
-                    "Stopping...",
-                    "Saving recording, please wait...",
-                    IsBusy: true,
-                    IsHideEnabled: false,
-                    IsStopEnabled: false,
-                    StopTooltipOverride: "Stopping recording...",
-                    IsTimerActive: false);
-
-            case RecorderState.Stopped:
-                return new(
-                    StatusKind.Stopped,
-                    "Recording stopped",
-                    "Stopped",
-                    "Stopped",
-                    string.Empty,
-                    IsCaptureNoticeVisible: false,
-                    IsHideVisible: false,
-                    IsHideEnabled: false,
-                    IsExitOnly: true,
-                    IsTimerActive: false);
-
-            case RecorderState.Error:
-                return new(
-                    StatusKind.Error,
-                    "Recording error",
-                    "Recording error",
-                    "Error (NOT recording)",
-                    "Show this error to your TA, or click Retry",
-                    ErrorMessage: snapshot.ErrorMessage ?? "Unknown error",
-                    IsCaptureNoticeVisible: false,
-                    IsHideVisible: false,
-                    IsHideEnabled: false,
-                    IsRetryVisible: true,
-                    IsExitOnly: true,
-                    IsTimerActive: false);
-
-            default:
-                return new(
-                    StatusKind.Busy,
-                    "Initializing...",
-                    "Initializing...",
-                    "Initializing...",
-                    HideHint,
-                    IsBusy: true);
-        }
-    }
-
     private void Apply(StatePresentation p)
     {
         string mockPrefix = _isMockMode ? "[MOCK] " : string.Empty;
@@ -433,15 +314,21 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged, IDisposable
         IsErrorVisible = p.Kind == StatusKind.Error;
         IsBusy = p.IsBusy;
         IsCaptureNoticeVisible = p.IsCaptureNoticeVisible;
+        IsStartVisible = p.IsStartVisible;
+        IsResumeVisible = p.IsResumeVisible;
+        IsPauseVisible = p.IsPauseVisible;
+        IsPauseEnabled = p.IsPauseEnabled;
         IsHideVisible = p.IsHideVisible;
         IsHideEnabled = p.IsHideEnabled;
         IsRetryVisible = p.IsRetryVisible;
         IsStopEnabled = p.IsStopEnabled;
-        StopButtonText = p.IsExitOnly ? ExitText : StopAndExitText;
+        StopButtonText = p.IsExitOnly ? ExitConfirmationCatalog.ExitText : ExitConfirmationCatalog.StopAndExitText;
         StopButtonTooltip = p.StopTooltipOverride ?? (p.IsExitOnly ? ExitTooltip : StopAndExitTooltip);
         HintText = p.HintText;
         TrayTooltip = $"{mockPrefix}FairPlay — {p.TrayStatus}";
         TrayMenuStatusText = $"Status: {p.TrayMenuStatus}";
+        TrayRecordAction = p.TrayRecordAction;
+        TrayRecordActionText = StatePresentationMapper.TrayActionLabelFor(p.TrayRecordAction);
         IsTimerActive = p.IsTimerActive;
     }
 
@@ -449,19 +336,7 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged, IDisposable
     {
         OnPropertyChanged(nameof(ExitConfirmation));
         OnPropertyChanged(nameof(RequiresExitConfirmation));
-    }
-
-    public static string FormatElapsed(TimeSpan elapsed)
-    {
-        if (elapsed < TimeSpan.Zero)
-        {
-            elapsed = TimeSpan.Zero;
-        }
-
-        int totalHours = (int)Math.Floor(elapsed.TotalHours);
-        return string.Create(
-            CultureInfo.InvariantCulture,
-            $"{totalHours:D2}:{elapsed.Minutes:D2}:{elapsed.Seconds:D2}");
+        OnPropertyChanged(nameof(CanPause));
     }
 
     private void SetField<T>(ref T field, T value, [CallerMemberName] string? propertyName = null)

@@ -37,6 +37,9 @@ internal sealed class RestartPolicy
         }
     }
 
+    /// <summary>Resets consecutive failure count after a clean user-initiated pause while keeping total count.</summary>
+    public void ResetConsecutiveFailures() => ConsecutiveFailures = 0;
+
     /// <summary>Consumes one restart attempt, or returns false when the limits are reached.</summary>
     public bool TryBeginAttempt(out int consecutiveAttempt)
     {

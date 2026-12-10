@@ -1,7 +1,12 @@
+using Microsoft.Win32.SafeHandles;
+
 namespace p3_rec;
 
 public sealed class FileRecordingStorage : IRecordingStorage
 {
+    private static readonly StringComparer PathComparer =
+        OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+
     private readonly int _bufferSize;
     private readonly int _missingFileRetries;
     private readonly TimeSpan _missingFileRetryDelay;
@@ -26,10 +31,16 @@ public sealed class FileRecordingStorage : IRecordingStorage
         _timeProvider = timeProvider ?? TimeProvider.System;
         _writeThrough = writeThrough;
         // Every allowed share prefix (e.g. both \\nonus\ and \\nonus.mini.pw.edu.pl\) is a stop root for the symlink walk.
+        // Preserve "/" as "/" rather than trimming it to "".
         _symlinkStopRoots = (allowedRootPrefixes ?? [])
             .Where(static prefix => !string.IsNullOrWhiteSpace(prefix))
-            .Select(static prefix => prefix!.TrimEnd('/', '\\'))
-            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Select(static prefix =>
+            {
+                string trimmed = prefix!.TrimEnd('/', '\\');
+                return trimmed.Length == 0 && prefix.StartsWith('/') ? "/" : trimmed;
+            })
+            .Where(static prefix => prefix.Length > 0)
+            .Distinct(PathComparer)
             .ToArray();
     }
 
@@ -59,36 +70,22 @@ public sealed class FileRecordingStorage : IRecordingStorage
             {
                 EnsureNoSymlinkInChain(fullPath);
 
-                FileAttributes attributes = File.GetAttributes(fullPath);
-                if (attributes.HasFlag(FileAttributes.ReparsePoint) ||
-                    attributes.HasFlag(FileAttributes.Directory) ||
-                    attributes.HasFlag(FileAttributes.Device) ||
-                    new FileInfo(fullPath).LinkTarget is not null)
-                {
-                    throw new RecordingStorageException("Recording storage path is not a regular file.");
-                }
-
-                // FileShare.Read permits live readers while blocking concurrent local writes on Windows/SMB
-                // (note: locking on Linux is advisory). WriteThrough (O_SYNC / FILE_FLAG_WRITE_THROUGH) makes a
-                // dead server block or fail the write instead of silently filling the client cache.
-                FileOptions fileOptions = FileOptions.Asynchronous | (_writeThrough ? FileOptions.WriteThrough : FileOptions.None);
-                var stream = new FileStream(
-                    fullPath,
-                    FileMode.Open,
-                    FileAccess.Write,
-                    FileShare.Read,
-                    bufferSize: _bufferSize,
-                    fileOptions);
+                FileStream stream = OpenRegularFileNoFollow(fullPath);
 
                 // Never overwrite footage already in the file (e.g. the server hands out the same path twice):
-                // MPEG-TS segments concatenate, so appending keeps both.
+                // MPEG-TS segments concatenate, so appending keeps both. Seeking also rejects FIFOs/pipes.
                 try
                 {
                     stream.Seek(0, SeekOrigin.End);
                 }
-                catch
+                catch (Exception ex)
                 {
                     stream.Dispose();
+                    if (ex is NotSupportedException or IOException)
+                    {
+                        throw new RecordingStorageException("Recording storage path is not a regular file.", ex);
+                    }
+
                     throw;
                 }
 
@@ -97,6 +94,10 @@ public sealed class FileRecordingStorage : IRecordingStorage
             catch (RecordingStorageException)
             {
                 throw;
+            }
+            catch (InvalidOperationException ex)
+            {
+                throw new RecordingStorageException("Recording storage path is not a regular file.", ex);
             }
             catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
             {
@@ -130,17 +131,84 @@ public sealed class FileRecordingStorage : IRecordingStorage
         }
     }
 
+    private FileStream OpenRegularFileNoFollow(string fullPath)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            // Atomic FILE_FLAG_OPEN_REPARSE_POINT + handle attribute verification eliminates leaf symlink TOCTOU.
+            SafeFileHandle handle = Win32.OpenRegularFileForWriteNoFollow(fullPath, _writeThrough);
+            try
+            {
+                return new FileStream(handle, FileAccess.Write, _bufferSize, isAsync: true);
+            }
+            catch
+            {
+                handle.Dispose();
+                throw;
+            }
+        }
+
+        if (OperatingSystem.IsLinux())
+        {
+            // Atomic openat(..., O_NOFOLLOW) directory walk + leaf O_NOFOLLOW + statx(S_IFREG) validation on the open fd
+            // eliminates both intermediate-directory and leaf symlink TOCTOU, FIFOs, and device nodes.
+            SafeFileHandle handle = Posix.OpenRegularFileForWriteNoFollow(
+                fullPath,
+                _writeThrough,
+                FindSymlinkStopRoot(fullPath));
+            try
+            {
+                return new FileStream(handle, FileAccess.Write, _bufferSize, isAsync: false);
+            }
+            catch
+            {
+                handle.Dispose();
+                throw;
+            }
+        }
+
+        // macOS/other fallback (non-production dev): pre-check attributes and open standard FileStream.
+        FileAttributes fallbackAttrs = File.GetAttributes(fullPath);
+        if (fallbackAttrs.HasFlag(FileAttributes.ReparsePoint) ||
+            fallbackAttrs.HasFlag(FileAttributes.Directory) ||
+            fallbackAttrs.HasFlag(FileAttributes.Device) ||
+            new FileInfo(fullPath).LinkTarget is not null)
+        {
+            throw new RecordingStorageException("Recording storage path is not a regular file.");
+        }
+
+        FileOptions fileOptions = FileOptions.Asynchronous | (_writeThrough ? FileOptions.WriteThrough : FileOptions.None);
+        return new FileStream(fullPath, FileMode.Open, FileAccess.Write, FileShare.Read, _bufferSize, fileOptions);
+    }
+
+    private string? FindSymlinkStopRoot(string fullPath)
+    {
+        string? best = null;
+        foreach (string stopRoot in _symlinkStopRoots)
+        {
+            bool matches = stopRoot == "/"
+                ? fullPath.StartsWith('/')
+                : fullPath.StartsWith(stopRoot + "/", StringComparison.Ordinal);
+            if (matches && (best is null || stopRoot.Length > best.Length))
+            {
+                best = stopRoot;
+            }
+        }
+
+        return best ?? Path.GetPathRoot(fullPath);
+    }
+
     private void EnsureNoSymlinkInChain(string fullPath)
     {
         string? dir = Path.GetDirectoryName(fullPath);
         string? root = Path.GetPathRoot(fullPath);
 
         while (!string.IsNullOrEmpty(dir) &&
-               !string.Equals(dir, root, StringComparison.OrdinalIgnoreCase))
+               !PathComparer.Equals(dir, root))
         {
             string normalizedDir = dir.TrimEnd('/', '\\');
             // Stop at the configured share mount prefix so legitimate symlink/autofs mounts (e.g., /home2/samba) are not rejected.
-            if (_symlinkStopRoots.Contains(normalizedDir, StringComparer.OrdinalIgnoreCase))
+            if (_symlinkStopRoots.Contains(normalizedDir, PathComparer))
             {
                 break;
             }
