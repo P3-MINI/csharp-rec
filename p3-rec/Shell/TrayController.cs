@@ -19,6 +19,7 @@ internal sealed class TrayController : IDisposable
     private NativeMenuItem? _statusItem;
     private NativeMenuItem? _toggleItem;
     private NativeMenuItem? _recordActionItem;
+    private NativeMenuItem? _borderItem;
     private NativeMenuItem? _stopItem;
     private TrayIcon? _trayIcon;
 
@@ -84,10 +85,29 @@ internal sealed class TrayController : IDisposable
                 _statusItem,
                 new NativeMenuItemSeparator(),
                 _toggleItem,
-                _recordActionItem,
-                new NativeMenuItemSeparator(),
-                _stopItem
+                _recordActionItem
             };
+
+            if (viewModel.IsBorderOverlaySupported)
+            {
+                _borderItem = new NativeMenuItem("Show Recording Border")
+                {
+                    ToggleType = NativeMenuItemToggleType.CheckBox,
+                    IsChecked = viewModel.IsBorderEnabled,
+                    IsEnabled = !_isExiting()
+                };
+                _borderItem.Click += (_, _) =>
+                {
+                    if (!_isExiting())
+                    {
+                        _viewModel.IsBorderEnabled = !_viewModel.IsBorderEnabled;
+                    }
+                };
+                menu.Add(_borderItem);
+            }
+
+            menu.Add(new NativeMenuItemSeparator());
+            menu.Add(_stopItem);
 
             icon = new TrayIcon
             {
@@ -121,6 +141,7 @@ internal sealed class TrayController : IDisposable
             _statusItem = null;
             _toggleItem = null;
             _recordActionItem = null;
+            _borderItem = null;
             _stopItem = null;
             return false;
         }
@@ -248,10 +269,21 @@ internal sealed class TrayController : IDisposable
                     }
                     break;
 
+                case nameof(MainWindowViewModel.IsBorderEnabled):
+                    if (_borderItem is not null)
+                    {
+                        _borderItem.IsChecked = _viewModel.IsBorderEnabled;
+                    }
+                    break;
+
                 case nameof(MainWindowViewModel.IsStopEnabled):
                     if (_stopItem is not null)
                     {
                         _stopItem.IsEnabled = _viewModel.IsStopEnabled;
+                    }
+                    if (_borderItem is not null)
+                    {
+                        _borderItem.IsEnabled = !_isExiting();
                     }
                     RefreshToggleLabel();
                     RefreshRecordActionItem();

@@ -440,6 +440,46 @@ public sealed class MainWindowViewModelTests
         Assert.Equal(WindowCloseDecision.Minimize, vm.EvaluateClosing(allowClose: false, isOsOrAppShutdown: false));
     }
 
+    [Fact]
+    public void ViewModel_BorderToggle_RespectsInitialOptionSupportAndNotifiesChanges()
+    {
+        var stub = new StubRecorder();
+        var env = new FakeHostEnvironment { Platform = OSPlatform.Linux };
+
+        using var enabledVm = new MainWindowViewModel(
+            stub,
+            new ImmediateUiDispatcher(),
+            env,
+            borderOverlaySupported: true,
+            borderEnabled: true);
+        Assert.True(enabledVm.IsBorderOverlaySupported);
+        Assert.True(enabledVm.IsBorderEnabled);
+
+        var changed = new List<string?>();
+        enabledVm.PropertyChanged += (_, e) => changed.Add(e.PropertyName);
+        enabledVm.IsBorderEnabled = false;
+        Assert.False(enabledVm.IsBorderEnabled);
+        Assert.Contains(nameof(MainWindowViewModel.IsBorderEnabled), changed);
+
+        using var cliDisabledVm = new MainWindowViewModel(
+            stub,
+            new ImmediateUiDispatcher(),
+            env,
+            borderOverlaySupported: true,
+            borderEnabled: false);
+        Assert.True(cliDisabledVm.IsBorderOverlaySupported);
+        Assert.False(cliDisabledVm.IsBorderEnabled);
+
+        using var unsupportedVm = new MainWindowViewModel(
+            stub,
+            new ImmediateUiDispatcher(),
+            env,
+            borderOverlaySupported: false,
+            borderEnabled: true);
+        Assert.False(unsupportedVm.IsBorderOverlaySupported);
+        Assert.False(unsupportedVm.IsBorderEnabled);
+    }
+
     private sealed class DeferredDispatcher(Queue<Action> queue) : IUiDispatcher
     {
         public void Post(Action action) => queue.Enqueue(action);

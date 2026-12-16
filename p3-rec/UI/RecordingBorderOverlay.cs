@@ -178,9 +178,10 @@ internal sealed class RecordingBorderOverlay : IDisposable
             ShowActivated = false,
             Focusable = false,
             IsHitTestVisible = false,
-            // Leave CanResize=true (no decorations + empty input shape prevent user resizing) so X11Window
-            // does not lock truncated PMinSize==PMaxSize hints on fractional HiDPI displays.
-            CanResize = true,
+            // On Linux X11, leave CanResize=true (no decorations + empty input shape prevent user resizing) so
+            // X11Window does not lock truncated PMinSize==PMaxSize hints on fractional HiDPI displays.
+            // On Windows, keep CanResize=false so Avalonia does not attach WS_THICKFRAME / non-client chrome.
+            CanResize = !OperatingSystem.IsWindows(),
             Topmost = true,
             WindowStartupLocation = WindowStartupLocation.Manual,
             Background = BorderBrush,

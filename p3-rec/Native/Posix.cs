@@ -12,6 +12,7 @@ internal static partial class Posix
     private const int O_NONBLOCK = 0x800;
     private const int O_CLOEXEC = 0x80000;
     private const int O_SYNC = 0x101000;
+    private const int O_PATH = 0x200000;
 
     private const int AtEmptyPath = 0x1000;
     private const uint StatxType = 0x0001;
@@ -172,7 +173,9 @@ internal static partial class Posix
     [SupportedOSPlatform("linux")]
     private static int OpenWithNoFollowWalk(string startDir, string[] segments, int leafFlags)
     {
-        int rootFd = Open(startDir, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+        // Use O_PATH so execute-only (e.g. 0711/0733) share directories can be traversed via openat(2)
+        // without requiring read/list permission on the directory itself.
+        int rootFd = Open(startDir, O_PATH | O_DIRECTORY | O_CLOEXEC, 0);
         if (rootFd < 0)
         {
             throw MapDirectoryOpenErrno(Marshal.GetLastPInvokeError());
@@ -181,7 +184,7 @@ internal static partial class Posix
         SafeFileHandle currentDir = new(rootFd, ownsHandle: true);
         try
         {
-            int dirFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+            int dirFlags = O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
             for (int i = 0; i < segments.Length - 1; i++)
             {
                 int nextFd = OpenAt((int)currentDir.DangerousGetHandle(), segments[i], dirFlags, 0);

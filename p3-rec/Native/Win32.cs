@@ -9,7 +9,16 @@ namespace p3_rec;
 /// <summary>user32/kernel32/advapi32 entry points (Windows only; the app ships x64 builds, so the *Ptr variants always exist).</summary>
 internal static partial class Win32
 {
+    public const int GwlStyle = -16;
     public const int GwlExStyle = -20;
+    public const uint WsPopup = 0x80000000;
+    public const uint WsCaption = 0x00C00000;
+    public const uint WsBorder = 0x00800000;
+    public const uint WsDlgFrame = 0x00400000;
+    public const uint WsSysMenu = 0x00080000;
+    public const uint WsThickFrame = 0x00040000;
+    public const uint WsMinimizeBox = 0x00020000;
+    public const uint WsMaximizeBox = 0x00010000;
     public const uint WsExTransparent = 0x00000020;
     public const uint WsExToolWindow = 0x00000080;
     public const uint WsExLayered = 0x00080000;
@@ -42,6 +51,13 @@ internal static partial class Win32
     private const uint FileAttributeReparsePoint = 0x0400;
     private const uint FileAttributeDirectory = 0x0010;
     private const uint FileAttributeDevice = 0x0040;
+
+    private const uint CoInitApartmentThreaded = 0x2;
+    private const uint ClsctxInprocServer = 0x1;
+    private const int RpcEChangedMode = unchecked((int)0x80010106);
+    private static readonly Guid ClsidShellLink = new("00021401-0000-0000-C000-000000000046");
+    private static readonly Guid IidIShellLinkW = new("000214F9-0000-0000-C000-000000000046");
+    private static readonly Guid IidIPersistFile = new("0000010B-0000-0000-C000-000000000046");
 
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [LibraryImport("user32.dll", EntryPoint = "GetWindowLongPtrW", SetLastError = true)]
@@ -113,6 +129,23 @@ internal static partial class Win32
     [LibraryImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool GetFileInformationByHandle(SafeFileHandle hFile, out ByHandleFileInformation lpFileInformation);
+
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [LibraryImport("ole32.dll")]
+    private static partial int CoInitializeEx(nint pvReserved, uint dwCoInit);
+
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [LibraryImport("ole32.dll")]
+    private static partial void CoUninitialize();
+
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [LibraryImport("ole32.dll")]
+    private static unsafe partial int CoCreateInstance(
+        Guid* rclsid,
+        nint pUnkOuter,
+        uint dwClsContext,
+        Guid* riid,
+        void** ppv);
 
     // Matches the exact 52-byte Win32 BY_HANDLE_FILE_INFORMATION ABI (FILETIME is two 4-byte DWORDs).
     [StructLayout(LayoutKind.Sequential, Pack = 4)]
@@ -214,6 +247,117 @@ internal static partial class Win32
         {
             handle.Dispose();
             throw;
+        }
+    }
+
+    /// <summary>
+    /// Creates a Windows shell shortcut (<c>.lnk</c>) via COM <c>IShellLinkW</c> + <c>IPersistFile</c>
+    /// using direct vtable calls (NativeAOT-compatible, no reflection or shell process).
+    /// </summary>
+    [SupportedOSPlatform("windows")]
+    public static unsafe void CreateShortcut(
+        string shortcutPath,
+        string targetPath,
+        string? workingDirectory = null,
+        string? description = null)
+    {
+        int initHr = CoInitializeEx(nint.Zero, CoInitApartmentThreaded);
+        bool shouldUninit = initHr >= 0;
+        if (initHr < 0 && initHr != RpcEChangedMode)
+        {
+            Marshal.ThrowExceptionForHR(initHr);
+        }
+
+        void* shellLink = null;
+        void* persistFile = null;
+        try
+        {
+            Guid clsid = ClsidShellLink;
+            Guid iidShellLink = IidIShellLinkW;
+            int hr = CoCreateInstance(&clsid, nint.Zero, ClsctxInprocServer, &iidShellLink, &shellLink);
+            if (hr < 0 || shellLink == null)
+            {
+                Marshal.ThrowExceptionForHR(hr < 0 ? hr : unchecked((int)0x80004005));
+            }
+
+            void** linkVtbl = *(void***)shellLink;
+
+            // IShellLinkW::SetPath (slot 20)
+            fixed (char* targetPtr = targetPath)
+            {
+                hr = ((delegate* unmanaged[Stdcall]<void*, char*, int>)linkVtbl[20])(shellLink, targetPtr);
+                if (hr < 0)
+                {
+                    Marshal.ThrowExceptionForHR(hr);
+                }
+
+                // IShellLinkW::SetIconLocation (slot 17)
+                ((delegate* unmanaged[Stdcall]<void*, char*, int, int>)linkVtbl[17])(shellLink, targetPtr, 0);
+            }
+
+            if (!string.IsNullOrWhiteSpace(workingDirectory))
+            {
+                // IShellLinkW::SetWorkingDirectory (slot 9)
+                fixed (char* dirPtr = workingDirectory)
+                {
+                    hr = ((delegate* unmanaged[Stdcall]<void*, char*, int>)linkVtbl[9])(shellLink, dirPtr);
+                    if (hr < 0)
+                    {
+                        Marshal.ThrowExceptionForHR(hr);
+                    }
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(description))
+            {
+                // IShellLinkW::SetDescription (slot 7)
+                fixed (char* descPtr = description)
+                {
+                    hr = ((delegate* unmanaged[Stdcall]<void*, char*, int>)linkVtbl[7])(shellLink, descPtr);
+                    if (hr < 0)
+                    {
+                        Marshal.ThrowExceptionForHR(hr);
+                    }
+                }
+            }
+
+            // IUnknown::QueryInterface (slot 0) -> IPersistFile
+            Guid iidPersist = IidIPersistFile;
+            hr = ((delegate* unmanaged[Stdcall]<void*, Guid*, void**, int>)linkVtbl[0])(shellLink, &iidPersist, &persistFile);
+            if (hr < 0 || persistFile == null)
+            {
+                Marshal.ThrowExceptionForHR(hr < 0 ? hr : unchecked((int)0x80004002));
+            }
+
+            // IPersistFile::Save (slot 6)
+            void** persistVtbl = *(void***)persistFile;
+            fixed (char* shortcutPtr = shortcutPath)
+            {
+                hr = ((delegate* unmanaged[Stdcall]<void*, char*, int, int>)persistVtbl[6])(persistFile, shortcutPtr, 1);
+                if (hr < 0)
+                {
+                    Marshal.ThrowExceptionForHR(hr);
+                }
+            }
+        }
+        finally
+        {
+            if (persistFile != null)
+            {
+                void** persistVtbl = *(void***)persistFile;
+                ((delegate* unmanaged[Stdcall]<void*, uint>)persistVtbl[2])(persistFile);
+            }
+
+            if (shellLink != null)
+            {
+                void** linkVtbl = *(void***)shellLink;
+                ((delegate* unmanaged[Stdcall]<void*, uint>)linkVtbl[2])(shellLink);
+            }
+
+            if (shouldUninit)
+            {
+                CoUninitialize();
+            }
         }
     }
 }

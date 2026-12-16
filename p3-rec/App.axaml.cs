@@ -24,6 +24,7 @@ public partial class App : Application, IExitUi
     private readonly IRecorderDiagnostics _diagnostics;
     private readonly Func<bool> _detectTray;
     private readonly bool _isMockMode;
+    private readonly bool _initialBorderEnabled;
 
     private IClassicDesktopStyleApplicationLifetime? _desktop;
     private RecorderHost? _recorders;
@@ -53,7 +54,8 @@ public partial class App : Application, IExitUi
         ISingleInstanceActivator? singleInstanceActivator = null,
         bool isMockMode = false,
         IRecorderDiagnostics? diagnostics = null,
-        Func<bool>? detectTray = null)
+        Func<bool>? detectTray = null,
+        bool borderEnabled = true)
     {
         ArgumentNullException.ThrowIfNull(recorderFactory);
         ArgumentNullException.ThrowIfNull(environment);
@@ -63,6 +65,7 @@ public partial class App : Application, IExitUi
         _detectTray = detectTray ?? (() => TrayAvailability.Detect(environment));
         _singleInstanceActivator = singleInstanceActivator;
         _isMockMode = isMockMode;
+        _initialBorderEnabled = borderEnabled;
     }
 
     private bool IsExiting => _shutdown?.IsExiting ?? false;
@@ -86,7 +89,8 @@ public partial class App : Application, IExitUi
         desktop.ShutdownRequested += OnShutdownRequested;
 
         bool trayAvailable = _detectTray();
-        _diagnostics.Info($"FairPlay {AppMetadata.Version} starting (tray available: {trayAvailable}, mock: {_isMockMode}).");
+        bool borderSupported = ShouldEnableBorderOverlay(_environment);
+        _diagnostics.Info($"FairPlay {AppMetadata.Version} starting (tray available: {trayAvailable}, mock: {_isMockMode}, border: {borderSupported && _initialBorderEnabled}).");
         _recorders = new RecorderHost(_recorderFactory);
         _shutdown = new ShutdownCoordinator(_recorders, this, MaxExitTeardownWait, _diagnostics);
 
@@ -96,7 +100,9 @@ public partial class App : Application, IExitUi
             _environment,
             trayAvailable,
             _isMockMode,
-            logFilePath: _diagnostics.LogFilePath);
+            logFilePath: _diagnostics.LogFilePath,
+            borderOverlaySupported: borderSupported,
+            borderEnabled: _initialBorderEnabled);
         _viewModel.PropertyChanged += OnViewModelPropertyChanged;
 
         _shellCommands = new RecorderShellController(
@@ -236,14 +242,16 @@ public partial class App : Application, IExitUi
 
     private void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
-        if (e.PropertyName != nameof(MainWindowViewModel.State) || _borderOverlay is null || _viewModel is null)
+        if (e.PropertyName is not (nameof(MainWindowViewModel.State) or nameof(MainWindowViewModel.IsBorderEnabled)) ||
+            _borderOverlay is null ||
+            _viewModel is null)
         {
             return;
         }
 
         try
         {
-            if (_viewModel.State == RecorderState.Recording && !IsExiting)
+            if (_viewModel.State == RecorderState.Recording && _viewModel.IsBorderEnabled && !IsExiting)
             {
                 _borderOverlay.Show();
             }

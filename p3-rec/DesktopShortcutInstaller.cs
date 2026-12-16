@@ -7,13 +7,15 @@ namespace p3_rec;
 
 /// <summary>
 /// Installs the platform-appropriate FairPlay desktop shortcut (<c>fairplay.desktop</c> on Linux,
-/// <c>fairplay.bat</c> on Windows) from embedded assembly resources on first run without overwriting
-/// existing files or failing app startup.
+/// <c>FairPlay Recorder.lnk</c> on Windows) on first run without overwriting existing files or failing app startup.
 /// </summary>
 public sealed class DesktopShortcutInstaller
 {
-    internal const string WindowsResourceName = "p3_rec.Shortcuts.fairplay.bat";
     internal const string LinuxResourceName = "p3_rec.Shortcuts.fairplay.desktop";
+    internal const string LinuxShortcutFileName = "fairplay.desktop";
+    internal const string WindowsShortcutFileName = "FairPlay Recorder.lnk";
+    internal const string WindowsTargetExecutable = @"\\nonus\teachers\hermant\public\p3-rec-windows\p3-rec.exe";
+    internal const string WindowsShortcutDescription = "MINI FairPlay desktop screen recorder";
     private const string GioExecutable = "/usr/bin/gio";
     private static readonly TimeSpan GioTimeout = TimeSpan.FromSeconds(2);
     private static readonly UnixFileMode ExecutableDesktopFileMode =
@@ -23,12 +25,18 @@ public sealed class DesktopShortcutInstaller
     private readonly string? _desktopDirectory;
     private readonly IRecorderDiagnostics _diagnostics;
     private readonly Action<string, byte[]>? _markLinuxDesktopFileTrusted;
+    private readonly Action<string, string, string?, string?>? _createWindowsShortcut;
 
     public DesktopShortcutInstaller(
         OSPlatform platform,
         string? desktopDirectory,
         IRecorderDiagnostics? diagnostics = null)
-        : this(platform, desktopDirectory, diagnostics, markLinuxDesktopFileTrusted: null)
+        : this(
+            platform,
+            desktopDirectory,
+            diagnostics,
+            markLinuxDesktopFileTrusted: null,
+            createWindowsShortcut: OperatingSystem.IsWindows() ? CreateDefaultWindowsShortcut : null)
     {
     }
 
@@ -36,13 +44,15 @@ public sealed class DesktopShortcutInstaller
         OSPlatform platform,
         string? desktopDirectory,
         IRecorderDiagnostics? diagnostics,
-        Action<string, byte[]>? markLinuxDesktopFileTrusted)
+        Action<string, byte[]>? markLinuxDesktopFileTrusted,
+        Action<string, string, string?, string?>? createWindowsShortcut = null)
     {
         // No fallback to the real Desktop here: only CreateDefault resolves it, so tests can never write there.
         _platform = platform;
         _desktopDirectory = desktopDirectory;
         _diagnostics = diagnostics ?? NullRecorderDiagnostics.Instance;
         _markLinuxDesktopFileTrusted = markLinuxDesktopFileTrusted;
+        _createWindowsShortcut = createWindowsShortcut;
     }
 
     public static DesktopShortcutInstaller CreateDefault(IHostEnvironment environment, IRecorderDiagnostics? diagnostics = null)
@@ -52,13 +62,13 @@ public sealed class DesktopShortcutInstaller
             environment.Platform,
             ResolveDesktopDirectory(),
             diagnostics,
-            TryMarkLinuxDesktopFileTrusted);
+            TryMarkLinuxDesktopFileTrusted,
+            CreateDefaultWindowsShortcut);
     }
 
     public bool EnsureInstalled()
     {
-        (string? resourceName, string? fileName, bool useCrlf, bool makeExecutable) = GetShortcutSpec(_platform);
-        if (resourceName is null || fileName is null)
+        if (_platform != OSPlatform.Windows && _platform != OSPlatform.Linux)
         {
             return false;
         }
@@ -68,20 +78,55 @@ public sealed class DesktopShortcutInstaller
             return false;
         }
 
+        // Trim trailing separators so lstat inspects the desktop directory entry itself.
+        string normalizedDesktopDir = _desktopDirectory.TrimEnd('/', '\\');
+        if (string.IsNullOrEmpty(normalizedDesktopDir) ||
+            !Path.IsPathFullyQualified(normalizedDesktopDir) ||
+            new DirectoryInfo(normalizedDesktopDir).LinkTarget is not null)
+        {
+            _diagnostics.Warn("Desktop directory is invalid or a symlink; skipping shortcut installation.");
+            return false;
+        }
+
+        return _platform == OSPlatform.Windows
+            ? EnsureWindowsShortcutInstalled(normalizedDesktopDir)
+            : EnsureLinuxDesktopEntryInstalled(normalizedDesktopDir);
+    }
+
+    private bool EnsureWindowsShortcutInstalled(string normalizedDesktopDir)
+    {
+        if (_createWindowsShortcut is null)
+        {
+            return false;
+        }
+
+        string targetPath = Path.Combine(normalizedDesktopDir, WindowsShortcutFileName);
+        if (File.Exists(targetPath) || Directory.Exists(targetPath) || new FileInfo(targetPath).LinkTarget is not null)
+        {
+            return false;
+        }
+
+        try
+        {
+            string? workingDirectory = ResolveWindowsWorkingDirectory();
+            _createWindowsShortcut(targetPath, WindowsTargetExecutable, workingDirectory, WindowsShortcutDescription);
+            _diagnostics.Info($"Installed desktop shortcut ({WindowsShortcutFileName}).");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            TryDeletePartialFile(targetPath);
+            _diagnostics.Warn($"Could not install desktop shortcut ({ex.GetType().Name}).");
+            return false;
+        }
+    }
+
+    private bool EnsureLinuxDesktopEntryInstalled(string normalizedDesktopDir)
+    {
         string? createdTargetPath = null;
         try
         {
-            // Trim trailing separators so lstat inspects the desktop directory entry itself.
-            string normalizedDesktopDir = _desktopDirectory.TrimEnd('/', '\\');
-            if (string.IsNullOrEmpty(normalizedDesktopDir) ||
-                !Path.IsPathFullyQualified(normalizedDesktopDir) ||
-                new DirectoryInfo(normalizedDesktopDir).LinkTarget is not null)
-            {
-                _diagnostics.Warn("Desktop directory is invalid or a symlink; skipping shortcut installation.");
-                return false;
-            }
-
-            string targetPath = Path.Combine(normalizedDesktopDir, fileName);
+            string targetPath = Path.Combine(normalizedDesktopDir, LinuxShortcutFileName);
 
             // Fast-path check before reading resource (FileMode.CreateNew below enforces atomicity).
             if (File.Exists(targetPath) || Directory.Exists(targetPath) || new FileInfo(targetPath).LinkTarget is not null)
@@ -89,14 +134,14 @@ public sealed class DesktopShortcutInstaller
                 return false;
             }
 
-            string? content = ReadEmbeddedResourceText(resourceName);
+            string? content = ReadEmbeddedResourceText(LinuxResourceName);
             if (string.IsNullOrWhiteSpace(content))
             {
                 _diagnostics.Warn("Embedded desktop shortcut resource was not found.");
                 return false;
             }
 
-            string normalized = NormalizeLineEndings(content, useCrlf);
+            string normalized = NormalizeLineEndings(content);
             byte[] bytes = Encoding.UTF8.GetBytes(normalized);
 
             var options = new FileStreamOptions
@@ -106,7 +151,7 @@ public sealed class DesktopShortcutInstaller
                 Share = FileShare.None
             };
 
-            if (makeExecutable && !OperatingSystem.IsWindows())
+            if (!OperatingSystem.IsWindows())
             {
                 options.UnixCreateMode = ExecutableDesktopFileMode;
             }
@@ -117,7 +162,7 @@ public sealed class DesktopShortcutInstaller
                 stream.Write(bytes, 0, bytes.Length);
                 stream.Flush();
 
-                if (makeExecutable && !OperatingSystem.IsWindows())
+                if (!OperatingSystem.IsWindows())
                 {
                     // Apply executable bit on the open fd (fchmod) so restrictive umasks never strip it.
                     try
@@ -134,7 +179,7 @@ public sealed class DesktopShortcutInstaller
             // Write and flush succeeded; never delete the shortcut if post-install desktop metadata fails.
             createdTargetPath = null;
 
-            if (makeExecutable && !OperatingSystem.IsWindows() && _markLinuxDesktopFileTrusted is not null)
+            if (!OperatingSystem.IsWindows() && _markLinuxDesktopFileTrusted is not null)
             {
                 _markLinuxDesktopFileTrusted(targetPath, bytes);
                 // Touch mtime after gio writes GVfs metadata so GNOME DING / XFCE re-reads trust immediately.
@@ -148,7 +193,7 @@ public sealed class DesktopShortcutInstaller
                 }
             }
 
-            _diagnostics.Info($"Installed desktop shortcut ({fileName}).");
+            _diagnostics.Info($"Installed desktop shortcut ({LinuxShortcutFileName}).");
             return true;
         }
         catch (IOException)
@@ -246,26 +291,33 @@ public sealed class DesktopShortcutInstaller
         }
     }
 
-    private static (string? ResourceName, string? FileName, bool UseCrlf, bool MakeExecutable) GetShortcutSpec(OSPlatform platform)
+    private static void CreateDefaultWindowsShortcut(
+        string shortcutPath,
+        string targetPath,
+        string? workingDirectory,
+        string? description)
     {
-        if (platform == OSPlatform.Windows)
+        if (OperatingSystem.IsWindows())
         {
-            return (WindowsResourceName, "fairplay.bat", UseCrlf: true, MakeExecutable: false);
+            Win32.CreateShortcut(shortcutPath, targetPath, workingDirectory, description);
         }
-
-        if (platform == OSPlatform.Linux)
-        {
-            return (LinuxResourceName, "fairplay.desktop", UseCrlf: false, MakeExecutable: true);
-        }
-
-        return (null, null, false, false);
     }
 
-    private static string NormalizeLineEndings(string content, bool useCrlf)
+    private static string? ResolveWindowsWorkingDirectory()
     {
-        string lf = content.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
-        return useCrlf ? lf.Replace("\n", "\r\n", StringComparison.Ordinal) : lf;
+        try
+        {
+            string dir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+            return string.IsNullOrWhiteSpace(dir) ? null : dir;
+        }
+        catch
+        {
+            return null;
+        }
     }
+
+    private static string NormalizeLineEndings(string content) =>
+        content.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
 
     private static string? ResolveDesktopDirectory()
     {

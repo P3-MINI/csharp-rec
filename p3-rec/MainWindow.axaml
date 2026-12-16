@@ -66,6 +66,13 @@
                            FontFeatures="tnum" />
             </Grid>
 
+            <CheckBox Content="Show recording border"
+                      IsChecked="{Binding IsBorderEnabled, Mode=TwoWay}"
+                      IsVisible="{Binding IsBorderOverlaySupported}"
+                      FontSize="12"
+                      Margin="0,2,0,0"
+                      ToolTip.Tip="Display a yellow border around each screen while recording" />
+
             <Border IsVisible="{Binding IsErrorVisible}"
                     Background="{DynamicResource ErrorBannerBackground}"
                     BorderBrush="{DynamicResource ErrorBannerBorder}"

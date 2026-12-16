@@ -50,6 +50,7 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged, IDisposable
     private TrayRecordAction _trayRecordAction = TrayRecordAction.Start;
     private string? _trayRecordActionText = "Start Recording";
     private bool _isTimerActive;
+    private bool _isBorderEnabled;
 
     public MainWindowViewModel(
         IRecorderStatus recorder,
@@ -59,7 +60,9 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged, IDisposable
         bool isMockMode = false,
         string? version = null,
         TimeProvider? timeProvider = null,
-        string? logFilePath = null)
+        string? logFilePath = null,
+        bool borderOverlaySupported = true,
+        bool borderEnabled = true)
     {
         ArgumentNullException.ThrowIfNull(recorder);
         ArgumentNullException.ThrowIfNull(dispatcher);
@@ -72,6 +75,8 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged, IDisposable
         _logFilePath = logFilePath;
         _trayAvailable = trayAvailable;
         _isMockMode = isMockMode;
+        IsBorderOverlaySupported = borderOverlaySupported;
+        _isBorderEnabled = borderOverlaySupported && borderEnabled;
 
         RecorderStateSnapshot initial = _recorder.GetSnapshot();
         Username = _recorder.Username;
@@ -99,6 +104,8 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged, IDisposable
     public RecorderState State => _lastState;
     public bool TrayAvailable => _trayAvailable;
     public bool IsMockMode => _isMockMode;
+    public bool IsBorderOverlaySupported { get; }
+    public bool IsBorderEnabled { get => _isBorderEnabled; set => SetField(ref _isBorderEnabled, value); }
 
     /// <summary>What the student must confirm before the app exits from the current state (Error and Paused included).</summary>
     public ExitConfirmationKind ExitConfirmation =>

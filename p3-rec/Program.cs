@@ -82,7 +82,8 @@ internal static class Program
                     environment,
                     singleInstance,
                     parsed.UseMock,
-                    diagnostics))
+                    diagnostics,
+                    borderEnabled: !parsed.NoBorder))
                 .UsePlatformDetect()
                 .WithInterFont()
                 .LogToTrace()
@@ -131,6 +132,7 @@ internal static class Program
         bool useMock = false;
         bool mockError = false;
         bool mockRestart = false;
+        bool noBorder = false;
         TimeSpan mockDelay = TimeSpan.FromMilliseconds(400);
 
         foreach (string arg in args)
@@ -138,13 +140,19 @@ internal static class Program
             if (arg is "--help" or "-h")
             {
                 WriteHelp(stdout);
-                return new CliParseResult(ExitCode: 0, UseMock: false, MockError: false, MockRestart: false, MockDelay: mockDelay);
+                return new CliParseResult(ExitCode: 0, UseMock: false, MockError: false, MockRestart: false, MockDelay: mockDelay, NoBorder: false);
             }
 
             if (arg is "--version" or "-v")
             {
                 stdout.WriteLine($"FairPlay Recorder (p3-rec) v{AppMetadata.Version}");
-                return new CliParseResult(ExitCode: 0, UseMock: false, MockError: false, MockRestart: false, MockDelay: mockDelay);
+                return new CliParseResult(ExitCode: 0, UseMock: false, MockError: false, MockRestart: false, MockDelay: mockDelay, NoBorder: false);
+            }
+
+            if (string.Equals(arg, "--no-border", StringComparison.OrdinalIgnoreCase))
+            {
+                noBorder = true;
+                continue;
             }
 
 #if DEBUG
@@ -178,10 +186,10 @@ internal static class Program
 
             stderr.WriteLine($"Unknown option: {arg}");
             WriteHelp(stderr);
-            return new CliParseResult(ExitCode: 1, UseMock: false, MockError: false, MockRestart: false, MockDelay: mockDelay);
+            return new CliParseResult(ExitCode: 1, UseMock: false, MockError: false, MockRestart: false, MockDelay: mockDelay, NoBorder: false);
         }
 
-        return new CliParseResult(ExitCode: null, useMock, mockError, mockRestart, mockDelay);
+        return new CliParseResult(ExitCode: null, useMock, mockError, mockRestart, mockDelay, noBorder);
     }
 
     private static Func<IRecorderService> CreateRecorderFactory(
@@ -206,6 +214,7 @@ internal static class Program
         writer.WriteLine("Usage: p3-rec [options]");
         writer.WriteLine("  -h, --help      Show this help message and exit");
         writer.WriteLine("  -v, --version   Show version and exit");
+        writer.WriteLine("  --no-border     Disable the yellow screen border while recording");
 #if DEBUG
         writer.WriteLine("  --mock          [DEBUG] Run offline with mocked SMS API, storage, and ffmpeg");
         writer.WriteLine("  --mock-error    [DEBUG] Simulate an SMS API error in mock mode");
@@ -244,4 +253,5 @@ internal sealed record CliParseResult(
     bool UseMock,
     bool MockError,
     bool MockRestart,
-    TimeSpan MockDelay);
+    TimeSpan MockDelay,
+    bool NoBorder = false);

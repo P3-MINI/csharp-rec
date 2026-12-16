@@ -9,6 +9,10 @@ namespace p3_rec;
 /// </summary>
 internal static class NativeOverlayInterop
 {
+    private const uint WindowsOverlayChromeStyles =
+        Win32.WsCaption | Win32.WsBorder | Win32.WsDlgFrame | Win32.WsSysMenu |
+        Win32.WsThickFrame | Win32.WsMinimizeBox | Win32.WsMaximizeBox;
+
     private const uint WindowsOverlayExStyle =
         Win32.WsExTransparent | Win32.WsExToolWindow | Win32.WsExLayered | Win32.WsExNoActivate;
 
@@ -90,9 +94,11 @@ internal static class NativeOverlayInterop
         {
             if (OperatingSystem.IsWindows())
             {
+                // Force a pure WS_POPUP window (no WS_CAPTION/WS_THICKFRAME) so Windows never clamps thin
+                // 4px border strips to SM_CYMINTRACK (~39px) or adds non-client chrome.
                 Win32Properties.AddWindowStylesCallback(
                     window,
-                    static (style, exStyle) => (style, exStyle | WindowsOverlayExStyle));
+                    static (style, exStyle) => ((style & ~WindowsOverlayChromeStyles) | Win32.WsPopup, exStyle | WindowsOverlayExStyle));
 
                 IPlatformHandle? handle = window.TryGetPlatformHandle();
                 if (handle is not null && handle.Handle != nint.Zero)
@@ -199,15 +205,22 @@ internal static class NativeOverlayInterop
 
     private static void ApplyWindowsAfterOpen(nint hwnd, ScreenBorderEdge edge)
     {
-        long currentStyle = Win32.GetWindowLongPtr(hwnd, Win32.GwlExStyle).ToInt64();
-        long updatedStyle = currentStyle | WindowsOverlayExStyle;
+        long currentStyle = Win32.GetWindowLongPtr(hwnd, Win32.GwlStyle).ToInt64();
+        long updatedStyle = (currentStyle & ~(long)WindowsOverlayChromeStyles) | Win32.WsPopup;
         if (updatedStyle != currentStyle)
         {
-            Win32.SetWindowLongPtr(hwnd, Win32.GwlExStyle, (nint)updatedStyle);
+            Win32.SetWindowLongPtr(hwnd, Win32.GwlStyle, (nint)updatedStyle);
+        }
+
+        long currentExStyle = Win32.GetWindowLongPtr(hwnd, Win32.GwlExStyle).ToInt64();
+        long updatedExStyle = currentExStyle | WindowsOverlayExStyle;
+        if (updatedExStyle != currentExStyle)
+        {
+            Win32.SetWindowLongPtr(hwnd, Win32.GwlExStyle, (nint)updatedExStyle);
         }
 
         // WS_EX_LAYERED windows need SetLayeredWindowAttributes unless backed by DirectComposition (WS_EX_NOREDIRECTIONBITMAP).
-        if ((updatedStyle & Win32.WsExNoRedirectionBitmap) == 0)
+        if ((updatedExStyle & Win32.WsExNoRedirectionBitmap) == 0)
         {
             Win32.SetLayeredWindowAttributes(hwnd, 0, 255, Win32.LwaAlpha);
         }

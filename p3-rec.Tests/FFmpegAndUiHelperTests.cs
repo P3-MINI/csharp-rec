@@ -226,11 +226,20 @@ public sealed class FFmpegAndUiHelperTests
         CliParseResult help = Program.ParseArgs(["--help"], stdout, stderr);
         Assert.Equal(0, help.ExitCode);
         Assert.Contains("Usage:", stdout.ToString(), StringComparison.Ordinal);
+        Assert.Contains("--no-border", stdout.ToString(), StringComparison.Ordinal);
 
         stdout.GetStringBuilder().Clear();
         CliParseResult version = Program.ParseArgs(["--version"], stdout, stderr);
         Assert.Equal(0, version.ExitCode);
         Assert.Contains("FairPlay Recorder", stdout.ToString(), StringComparison.Ordinal);
+
+        CliParseResult noBorder = Program.ParseArgs(["--no-border"], stdout, stderr);
+        Assert.Null(noBorder.ExitCode);
+        Assert.True(noBorder.NoBorder);
+
+        CliParseResult defaultArgs = Program.ParseArgs([], stdout, stderr);
+        Assert.Null(defaultArgs.ExitCode);
+        Assert.False(defaultArgs.NoBorder);
 
         CliParseResult unknown = Program.ParseArgs(["--mok"], stdout, stderr);
         Assert.Equal(1, unknown.ExitCode);

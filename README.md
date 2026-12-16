@@ -8,10 +8,10 @@ Cross-platform desktop screen recorder for MINI lab assignments and exams (`.NET
 - Supports **Pause** (with confirmation dialog; hides the yellow border, stops `ffmpeg`, and freezes elapsed time) and **Resume** (requests a fresh recording segment from the SMS API and continues the cumulative elapsed timer).
 - Requests a per-student recording location from `https://sms.mini.pw.edu.pl/create?username=<login>` and validates it against allowed lab share prefixes (`\\nonus\teachers\`, `\\nonus.mini.pw.edu.pl\teachers\`, `/home2/samba/`).
 - Captures screen video only (no audio) via `ffmpeg` (`x11grab` on Linux X11, `gdigrab` on Windows) as MPEG-TS piped directly into the network share file.
-- Displays a click-through yellow border around every connected screen while recording is active.
+- Displays a click-through yellow border around every connected screen while recording is active (toggleable from the window, tray menu, or `--no-border`).
 - Automatically recovers from transient `ffmpeg`, display-change, or network-share interruptions by opening a new segment.
 - Enforces one instance per user session (relaunching focuses the running window).
-- On first run, installs the embedded desktop launcher (`fairplay.desktop` on Linux, `fairplay.bat` on Windows) without overwriting existing files.
+- On first run, installs the desktop launcher (`fairplay.desktop` on Linux, `FairPlay Recorder.lnk` pointing to `\\nonus\teachers\hermant\public\p3-rec-windows\p3-rec.exe` on Windows) without overwriting existing files.
 
 ## Requirements
 
@@ -23,6 +23,7 @@ Cross-platform desktop screen recorder for MINI lab assignments and exams (`.NET
 ```text
 p3-rec -h, --help      Show usage and exit
 p3-rec -v, --version   Show version and exit
+p3-rec --no-border     Disable the yellow screen border while recording
 ```
 
 In `Debug` builds only, offline UI testing flags are available (zero network requests or real `ffmpeg` processes):

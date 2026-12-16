@@ -487,16 +487,13 @@ public sealed class InfrastructureTests : IDisposable
     [Fact]
     public void DesktopShortcutInstaller_EmbeddedResourcesArePresentInAssembly()
     {
-        string? bat = DesktopShortcutInstaller.ReadEmbeddedResourceText(DesktopShortcutInstaller.WindowsResourceName);
         string? desktop = DesktopShortcutInstaller.ReadEmbeddedResourceText(DesktopShortcutInstaller.LinuxResourceName);
-
-        Assert.NotNull(bat);
-        Assert.Contains("nonus.mini.pw.edu.pl", bat, StringComparison.Ordinal);
-        Assert.Contains("p3-rec.exe", bat, StringComparison.Ordinal);
 
         Assert.NotNull(desktop);
         Assert.Contains("[Desktop Entry]", desktop, StringComparison.Ordinal);
         Assert.Contains("FairPlay Recorder", desktop, StringComparison.Ordinal);
+        Assert.StartsWith(@"\\nonus\teachers\", DesktopShortcutInstaller.WindowsTargetExecutable, StringComparison.OrdinalIgnoreCase);
+        Assert.EndsWith("p3-rec.exe", DesktopShortcutInstaller.WindowsTargetExecutable, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
@@ -529,23 +526,43 @@ public sealed class InfrastructureTests : IDisposable
     }
 
     [Fact]
-    public void DesktopShortcutInstaller_WindowsInstallsCrlfBatchFileOnceWithoutOverwriting()
+    public void DesktopShortcutInstaller_WindowsInstallsLnkOnceWithoutOverwriting()
     {
         string fakeDesktop = Path.Combine(_tempDir, "win-desktop");
         Directory.CreateDirectory(fakeDesktop);
-        var installer = new DesktopShortcutInstaller(OSPlatform.Windows, fakeDesktop);
+
+        int calls = 0;
+        string? capturedShortcutPath = null;
+        string? capturedTargetPath = null;
+        string? capturedDescription = null;
+
+        var installer = new DesktopShortcutInstaller(
+            OSPlatform.Windows,
+            fakeDesktop,
+            NullRecorderDiagnostics.Instance,
+            markLinuxDesktopFileTrusted: null,
+            createWindowsShortcut: (shortcutPath, targetPath, _, description) =>
+            {
+                calls++;
+                capturedShortcutPath = shortcutPath;
+                capturedTargetPath = targetPath;
+                capturedDescription = description;
+                File.WriteAllBytes(shortcutPath, [0x4C, 0x00, 0x00, 0x00]);
+            });
 
         bool firstRun = installer.EnsureInstalled();
-        string targetPath = Path.Combine(fakeDesktop, "fairplay.bat");
+        string targetPath = Path.Combine(fakeDesktop, DesktopShortcutInstaller.WindowsShortcutFileName);
 
         Assert.True(firstRun);
+        Assert.Equal(1, calls);
+        Assert.Equal(targetPath, capturedShortcutPath);
+        Assert.Equal(DesktopShortcutInstaller.WindowsTargetExecutable, capturedTargetPath);
+        Assert.Equal(DesktopShortcutInstaller.WindowsShortcutDescription, capturedDescription);
         Assert.True(File.Exists(targetPath));
-        string content = File.ReadAllText(targetPath);
-        Assert.Contains("\r\n", content, StringComparison.Ordinal);
-        Assert.Contains("p3-rec.exe", content, StringComparison.Ordinal);
 
         bool secondRun = installer.EnsureInstalled();
         Assert.False(secondRun);
+        Assert.Equal(1, calls);
     }
 
     [Fact]
@@ -813,5 +830,51 @@ public sealed class InfrastructureTests : IDisposable
             allowedRootPrefixes: ["/"]);
         await Assert.ThrowsAsync<RecordingStorageException>(() =>
             rootPrefixStorage.OpenWriteAsync(Path.Combine(symlinkSubdir, "rec.ts")));
+    }
+
+    [Fact]
+    public async Task FileRecordingStorage_LinuxOpensWritableFileInsideExecuteOnlyDirectory()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            return;
+        }
+
+        string shareRoot = Path.Combine(_tempDir, "exec-only-share");
+        string dropboxDir = Path.Combine(shareRoot, "recordings");
+        Directory.CreateDirectory(dropboxDir);
+        string filePath = Path.Combine(dropboxDir, "exam-001.ts");
+        await File.WriteAllBytesAsync(filePath, [0x47]);
+
+        File.SetUnixFileMode(
+            filePath,
+            UnixFileMode.UserRead | UnixFileMode.UserWrite |
+            UnixFileMode.GroupRead | UnixFileMode.GroupWrite |
+            UnixFileMode.OtherRead | UnixFileMode.OtherWrite);
+
+        // Execute-only (0111) directory: cannot be listed/opened with O_RDONLY, only traversed with O_PATH.
+        File.SetUnixFileMode(
+            dropboxDir,
+            UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute);
+        try
+        {
+            var storage = new FileRecordingStorage(
+                missingFileRetries: 0,
+                allowedRootPrefixes: [shareRoot + Path.DirectorySeparatorChar],
+                writeThrough: false);
+
+            await using (Stream stream = await storage.OpenWriteAsync(filePath))
+            {
+                await stream.WriteAsync(new byte[] { 0x11, 0x22 });
+            }
+
+            Assert.Equal([0x47, 0x11, 0x22], await File.ReadAllBytesAsync(filePath));
+        }
+        finally
+        {
+            File.SetUnixFileMode(
+                dropboxDir,
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
     }
 }
