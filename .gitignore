@@ -479,6 +479,9 @@ $RECYCLE.BIN/
 
 # Windows shortcuts
 *.lnk
+!/FairPlay Recorder.lnk
 
 # Vim temporary swap files
 *.swp
+
+!FairPlay Recorder.lnk
